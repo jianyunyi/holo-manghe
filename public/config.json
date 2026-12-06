@@ -1,0 +1,89 @@
+{
+  "cabinet": {
+    "brand": "holo",
+    "marqueeTitle": "BLIND BOX CLAW",
+    "marqueeSubtitle": "SERIES 01 ★ 5 HOLO CARDS INSIDE",
+    "sideSubtitle": "BLIND BOX ARCADE  ·  SERIES 01",
+    "modelCode": "MODEL HC-01",
+    "posterTitle": "COLLECT ALL 5 HOLO CHARACTERS",
+    "posterFooter": "TOKYO BOUTIQUE EDITION  ·  FREE PLAY ★"
+  },
+  "physics": {
+    "gravity": -14.5,
+    "boxMass": 0.48,
+    "clawSpeed": 1.65,
+    "enableSlip": true,
+    "slipThreshold": 0.24,
+    "slipChance": 0.5
+  },
+  "skins": [
+    { "name": "Cobalt", "color": "#2b3ff0" },
+    { "name": "Ember", "color": "#f0542c" },
+    { "name": "Grape", "color": "#7a42f0" },
+    { "name": "Pine", "color": "#0e9c79" },
+    { "name": "Night", "color": "#23273d" },
+    { "name": "Bubblegum", "color": "#ec4f9a" }
+  ],
+  "gacha": {
+    "cardsPerBox": 5,
+    "pityUltraAfter": 3,
+    "guaranteeRarePerBox": true,
+    "tierWeights": {
+      "common": 58,
+      "rare": 32,
+      "ultra": 10
+    }
+  },
+  "cards": [
+    {
+      "name": "Blip",
+      "key": "blip",
+      "type": "Spark",
+      "no": "014",
+      "tier": "common",
+      "label": "Common",
+      "mark": "●",
+      "weight": 1.1
+    },
+    {
+      "name": "Cubit",
+      "key": "cubit",
+      "type": "Block",
+      "no": "027",
+      "tier": "common",
+      "label": "Common",
+      "mark": "●",
+      "weight": 1.0
+    },
+    {
+      "name": "Facet",
+      "key": "facet",
+      "type": "Prism",
+      "no": "063",
+      "tier": "rare",
+      "label": "Rare",
+      "mark": "◆",
+      "weight": 1.05
+    },
+    {
+      "name": "Ringo",
+      "key": "ringo",
+      "type": "Orbit",
+      "no": "088",
+      "tier": "rare",
+      "label": "Holo rare",
+      "mark": "◆◆",
+      "weight": 0.95
+    },
+    {
+      "name": "Nova",
+      "key": "nova",
+      "type": "Star",
+      "no": "120",
+      "tier": "ultra",
+      "label": "Ultra rare",
+      "mark": "★",
+      "weight": 1.0
+    }
+  ]
+}

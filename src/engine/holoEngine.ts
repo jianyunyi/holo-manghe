@@ -9,6 +9,7 @@ import {
   type CharacterArt,
   type PackSkin,
 } from '../data/art';
+import type { GachaCardSpec } from '../data/config';
 import { AudioEngine } from './audio';
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
@@ -68,9 +69,10 @@ const rig = ({ body, eyes, mouth, joy }: CharacterArt) =>
   `<img class="smile" style="${boxOf(mouth)}" src="${mouth[3]}" alt="">` +
   (joy ? `<img class="joy" style="${boxOf(joy)}" src="${joy[3]}" alt="">` : '');
 
-const cardHTML = (d: CardSpec) =>
+const cardHTML = (d: CardSpec | GachaCardSpec) =>
   `<i class="slab"></i><i class="slab"></i><i class="slab"></i>` +
   `<div class="face">` +
+  `${'isNew' in d && d.isNew ? '<span class="new-badge">NEW</span>' : ''}` +
   `<div class="win"><i class="drop"></i></div>` +
   `<b class="name">${d.name}</b>` +
   `<span class="type">${d.type}</span>` +
@@ -182,7 +184,7 @@ interface FanPos {
 
 interface CardInstance {
   el: HTMLDivElement;
-  d: CardSpec;
+  d: CardSpec | GachaCardSpec;
   i: number;
   slot: number;
   face: HTMLDivElement;
@@ -292,6 +294,7 @@ export interface HoloController {
 
 export interface HoloEngineOptions {
   initialSkin?: PackSkin;
+  cards?: GachaCardSpec[];
   onSpread?: () => void;
 }
 
@@ -302,6 +305,8 @@ export function createHoloEngine(
 ): HoloController {
   const { scene, pack, lid, flap, hit, ground, flow, rays, fx, again, live } = els;
   const fxc = fx.getContext('2d');
+  const activeDeck: readonly (CardSpec | GachaCardSpec)[] =
+    options?.cards && options.cards.length > 0 ? options.cards : CARD_DATA;
   ensureGlitterMask();
 
   const frontSkin = pack.querySelector<HTMLDivElement>(':scope > .skin.front')!;
@@ -858,16 +863,37 @@ export function createHoloEngine(
     const vw = window.innerWidth;
     if (window.innerHeight > vw * 1.15) {
       const w = Math.min((vw - 34) / 2, (window.innerHeight - 150) / 2.72 / 1.4, cw);
-      const [X, Y, rz] = [
-        [-1, -1, -4],
-        [1, -1, 4],
-        [0, 0, 0],
-        [-1, 1, 3],
-        [1, 1, -3],
-      ][c.slot];
-      return { x: X * (w / 2 + 5), y: -15 + Y * w * 1.4 * 0.86, z: X || Y ? 0 : 40, rz, s: w / cw };
+      if (n === 5) {
+        const [X, Y, rz] = [
+          [-1, -1, -4],
+          [1, -1, 4],
+          [0, 0, 0],
+          [-1, 1, 3],
+          [1, 1, -3],
+        ][c.slot];
+        return { x: X * (w / 2 + 5), y: -15 + Y * w * 1.4 * 0.86, z: X || Y ? 0 : 40, rz, s: w / cw };
+      }
+      const cols = n <= 2 ? n : 2;
+      const rows = Math.ceil(n / cols);
+      const row = Math.floor(c.slot / cols);
+      const col = c.slot % cols;
+      const inRow = row === rows - 1 ? n - row * cols : cols;
+      const cx = col - (inRow - 1) / 2;
+      const cy = row - (rows - 1) / 2;
+      const scale = Math.min(w / cw, (window.innerHeight - 170) / (rows * cw * 1.4 * 1.04));
+      const sw = cw * scale;
+      return {
+        x: cx * (sw + 10),
+        y: -15 + cy * sw * 1.4 * 1.04,
+        z: 0,
+        rz: cx * 3,
+        s: scale,
+      };
     }
-    const s = clamp((vw - 48) / (cw * (1 + (n - 1) * 1.08)), 0.6, 1);
+    if (n <= 1) {
+      return { x: 0, y: -window.innerHeight * 0.03, z: 30, rz: 0, s: 1 };
+    }
+    const s = clamp((vw - 48) / (cw * (1 + (n - 1) * 1.08)), 0.56, 1);
     const w = cw * s;
     const side = Math.min(w * 1.08, (vw - 40 - w) / (n - 1));
     const tight = side < w;
@@ -918,13 +944,14 @@ export function createHoloEngine(
 
   function spawnCards() {
     const maxY = maxJagY;
-    cards = shuffle([...CARD_DATA]).map((d, i) => {
+    const total = activeDeck.length;
+    cards = shuffle([...activeDeck]).map((d, i) => {
       const el = document.createElement('div');
       el.className = `card ${d.tier} ${d.key}`;
       el.innerHTML = cardHTML(d);
       el.setAttribute('role', 'img');
       el.setAttribute('aria-label', `${d.name}, ${d.label}, number ${d.no}`);
-      const initZ = String(CARD_DATA.length - i);
+      const initZ = String(total - i);
       el.style.zIndex = initZ;
       scene.append(el);
 
@@ -946,7 +973,7 @@ export function createHoloEngine(
         el,
         d,
         i,
-        slot: CARD_DATA.length - 1 - i,
+        slot: total - 1 - i,
         face: el.querySelector<HTMLDivElement>('.face')!,
         eyes: Array.from(el.querySelectorAll<HTMLElement>('.eye')),
         blinkAt: t + rand(0.6, 3.2),
@@ -958,7 +985,7 @@ export function createHoloEngine(
         glad: false,
         up: false,
         until: 0,
-        rank: CARD_DATA.length - i,
+        rank: total - i,
         f: null,
         from: 0,
         x0: 0,
@@ -1069,7 +1096,7 @@ export function createHoloEngine(
     tear.p.x = tear.p.to = 1;
     clips(1);
     hit.disabled = true;
-    live.textContent = `${skin?.[0] ?? 'Holo'} blind box opened: ${CARD_DATA.map((d) => d.name).join(', ')}.`;
+    live.textContent = `${skin?.[0] ?? 'Holo'} blind box opened: ${activeDeck.map((d) => d.name).join(', ')}.`;
 
     // Pop hinged 3D blind-box lid wide open backward as cards launch
     lidSpring.set(0.28, 0.38);

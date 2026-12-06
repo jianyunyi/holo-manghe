@@ -1,5 +1,14 @@
 import * as THREE from 'three';
-import { ART, CARD_DATA, RAINBOW_BANDS, type PackSkin } from '../../data/art';
+import {
+  ART,
+  CARD_DATA,
+  RAINBOW_BANDS,
+  getPosterBodyUrls,
+  getSparkleCoreUrls,
+  loadCachedImage,
+  type PackSkin,
+} from '../../data/art';
+import type { CabinetBrandingConfig } from '../../data/config';
 
 export interface BlindBoxMaterialSet {
   materials: THREE.MeshStandardMaterial[];
@@ -11,18 +20,26 @@ export interface LoadedArtAssets {
   characters: HTMLImageElement[];
 }
 
-function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
+function makeCanvas(
+  logicalW: number,
+  logicalH: number,
+  texScale = 1
+): [HTMLCanvasElement, CanvasRenderingContext2D] {
+  const scale = Math.max(0.35, Math.min(1, texScale));
   const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
+  c.width = Math.max(16, Math.round(logicalW * scale));
+  c.height = Math.max(16, Math.round(logicalH * scale));
   const ctx = c.getContext('2d')!;
+  if (scale !== 1) {
+    ctx.scale(c.width / logicalW, c.height / logicalH);
+  }
   return [c, ctx];
 }
 
 function finishTexture(canvas: HTMLCanvasElement, maxAniso: number): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = Math.min(8, maxAniso || 1);
+  tex.anisotropy = Math.max(1, Math.min(8, maxAniso || 1));
   tex.needsUpdate = true;
   return tex;
 }
@@ -35,27 +52,21 @@ function shadeHex(hex: string, amt: number): string {
   return `rgb(${r},${g},${b})`;
 }
 
-function loadImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(img);
-    img.src = src;
-  });
+/** First-paint Priority 1: Loads only the 4 Sparkle mascot layers for the 3D blind boxes */
+export async function loadSparkleMascotAssets(): Promise<HTMLImageElement[]> {
+  return Promise.all(getSparkleCoreUrls().map(loadCachedImage));
 }
 
-/** Loads the Sparkle mascot layers + all 5 collectible character renders for cabinet posters & blind boxes */
+/** First-paint Priority 2: Loads the 5 character body thumbnails for the front cabinet poster */
+export async function loadPosterCharacterAssets(): Promise<HTMLImageElement[]> {
+  return Promise.all(getPosterBodyUrls().map(loadCachedImage));
+}
+
+/** Convenience wrapper loading both first-paint mascot + poster layers */
 export async function loadCabinetArtAssets(): Promise<LoadedArtAssets> {
-  const mascotSrcs = [
-    ART.sparkle.body,
-    ART.sparkle.eyes[0][3],
-    ART.sparkle.eyes[1][3],
-    ART.sparkle.mouth[3],
-  ];
-  const charSrcs = CARD_DATA.map((c) => ART[c.key].body);
   const [mascot, characters] = await Promise.all([
-    Promise.all(mascotSrcs.map(loadImage)),
-    Promise.all(charSrcs.map(loadImage)),
+    loadSparkleMascotAssets(),
+    loadPosterCharacterAssets(),
   ]);
   return { mascot, characters };
 }
@@ -67,13 +78,14 @@ export async function loadCabinetArtAssets(): Promise<LoadedArtAssets> {
 export function createBlindBoxMaterials(
   skin: PackSkin,
   mascotImgs: HTMLImageElement[],
-  maxAniso: number
+  maxAniso: number,
+  texScale = 1
 ): BlindBoxMaterialSet {
   const [seriesName, baseHex] = skin;
   const textures: THREE.CanvasTexture[] = [];
 
   // 1. Front face (256 x 356)
-  const [fc, fctx] = makeCanvas(256, 356);
+  const [fc, fctx] = makeCanvas(256, 356, texScale);
   const fGrad = fctx.createLinearGradient(0, 0, 220, 356);
   fGrad.addColorStop(0, shadeHex(baseHex, 24));
   fGrad.addColorStop(0.55, baseHex);
@@ -174,7 +186,7 @@ export function createBlindBoxMaterials(
   textures.push(frontTex);
 
   // 2. Side face (128 x 356)
-  const [sc, sctx] = makeCanvas(128, 356);
+  const [sc, sctx] = makeCanvas(128, 356, texScale);
   const sGrad = sctx.createLinearGradient(0, 0, 0, 356);
   sGrad.addColorStop(0, shadeHex(baseHex, 8));
   sGrad.addColorStop(1, shadeHex(baseHex, -32));
@@ -211,7 +223,7 @@ export function createBlindBoxMaterials(
   textures.push(sideTex);
 
   // 3. Top lid face (256 x 128)
-  const [tc, tctx] = makeCanvas(256, 128);
+  const [tc, tctx] = makeCanvas(256, 128, texScale);
   const tGrad = tctx.createLinearGradient(0, 0, 256, 128);
   tGrad.addColorStop(0, shadeHex(baseHex, 34));
   tGrad.addColorStop(1, shadeHex(baseHex, -6));
@@ -235,7 +247,7 @@ export function createBlindBoxMaterials(
   textures.push(topTex);
 
   // 4. Back face (256 x 356)
-  const [bc, bctx] = makeCanvas(256, 356);
+  const [bc, bctx] = makeCanvas(256, 356, texScale);
   bctx.fillStyle = shadeHex(baseHex, -12);
   bctx.fillRect(0, 0, 256, 356);
   bctx.fillStyle = 'rgba(255,255,255,0.9)';
@@ -273,8 +285,12 @@ export function createBlindBoxMaterials(
 }
 
 /** High-resolution illuminated marquee banner texture for top of the claw machine */
-export function createMarqueeTexture(maxAniso: number): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(1024, 240);
+export function createMarqueeTexture(
+  maxAniso: number,
+  branding?: Partial<CabinetBrandingConfig>,
+  texScale = 1
+): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(1024, 240, texScale);
 
   const bg = ctx.createLinearGradient(0, 0, 1024, 240);
   bg.addColorStop(0, '#191c2e');
@@ -315,7 +331,7 @@ export function createMarqueeTexture(maxAniso: number): THREE.CanvasTexture {
   ctx.font = '800 112px ui-rounded, "SF Pro Rounded", system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('holo', 310, 122);
+  ctx.fillText(branding?.brand ?? 'holo', 310, 122);
 
   // Vertical hairline divider
   ctx.fillStyle = 'rgba(255,255,255,0.22)';
@@ -325,18 +341,18 @@ export function createMarqueeTexture(maxAniso: number): THREE.CanvasTexture {
   ctx.textAlign = 'left';
   ctx.fillStyle = '#ffffff';
   ctx.font = '800 40px system-ui, -apple-system, sans-serif';
-  ctx.fillText('BLIND BOX CLAW', 522, 98);
+  ctx.fillText(branding?.marqueeTitle ?? 'BLIND BOX CLAW', 522, 98);
 
   ctx.fillStyle = '#ffd34d';
   ctx.font = '700 21px system-ui, -apple-system, sans-serif';
-  ctx.fillText('SERIES 01  ★  5 HOLO CARDS INSIDE', 522, 148);
+  ctx.fillText(branding?.marqueeSubtitle ?? 'SERIES 01  ★  5 HOLO CARDS INSIDE', 522, 148);
 
   return finishTexture(c, maxAniso);
 }
 
 /** Boutique studio back-panel graphic inside the claw machine bay */
-export function createBackWallTexture(maxAniso: number): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(512, 512);
+export function createBackWallTexture(maxAniso: number, texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 512, texScale);
   const bg = ctx.createLinearGradient(0, 0, 0, 512);
   bg.addColorStop(0, '#22263b');
   bg.addColorStop(0.55, '#1b1e30');
@@ -402,9 +418,11 @@ export function createBackWallTexture(maxAniso: number): THREE.CanvasTexture {
 /** Designer-toy collector showcase poster on the front pedestal between pickup bay and coin mech */
 export function createFrontPosterTexture(
   characterImgs: HTMLImageElement[],
-  maxAniso: number
+  maxAniso: number,
+  branding?: Partial<CabinetBrandingConfig>,
+  texScale = 1
 ): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(512, 340);
+  const [c, ctx] = makeCanvas(512, 340, texScale);
 
   // Warm cream card stock with subtle diagonal stripe band
   ctx.fillStyle = '#faf7f0';
@@ -423,7 +441,7 @@ export function createFrontPosterTexture(
   ctx.fillStyle = '#ffffff';
   ctx.font = '800 24px ui-rounded, system-ui, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText('COLLECT ALL 5 HOLO CHARACTERS', 256, 46);
+  ctx.fillText(branding?.posterTitle ?? 'COLLECT ALL 5 HOLO CHARACTERS', 256, 46);
 
   // 5 circular showcase medallions featuring real character bodies
   const colors = ['#ffd8c9', '#dcf3b5', '#cfc4ff', '#bdd4ff', '#ffe89c'];
@@ -478,8 +496,13 @@ export function createFrontPosterTexture(
 }
 
 /** Boutique pop-art side cabinet decal panel (left & right walls of lower pedestal) */
-export function createCabinetSideTexture(maxAniso: number): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(512, 384);
+export function createCabinetSideTexture(
+  maxAniso: number,
+  branding?: Partial<CabinetBrandingConfig>,
+  cardsPerBox = 5,
+  texScale = 1
+): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 384, texScale);
 
   ctx.fillStyle = '#f5f1e8';
   ctx.fillRect(0, 0, 512, 384);
@@ -505,11 +528,11 @@ export function createCabinetSideTexture(maxAniso: number): THREE.CanvasTexture 
   // Bold boutique typography
   ctx.fillStyle = '#1b1d2b';
   ctx.font = '800 72px ui-rounded, system-ui, sans-serif';
-  ctx.fillText('holo', 42, 120);
+  ctx.fillText(branding?.brand ?? 'holo', 42, 120);
 
   ctx.fillStyle = '#6f6c66';
   ctx.font = '700 18px system-ui, sans-serif';
-  ctx.fillText('BLIND BOX ARCADE  ·  SERIES 01', 44, 156);
+  ctx.fillText(branding?.sideSubtitle ?? 'BLIND BOX ARCADE  ·  SERIES 01', 44, 156);
 
   // Molded cooling vent louver slots near bottom-left
   ctx.fillStyle = '#242736';
@@ -527,17 +550,17 @@ export function createCabinetSideTexture(maxAniso: number): THREE.CanvasTexture 
   ctx.fillStyle = '#ffffff';
   ctx.font = '700 13px ui-monospace, monospace';
   ctx.textAlign = 'center';
-  ctx.fillText('MODEL HC-01', 401, 308);
+  ctx.fillText(branding?.modelCode ?? 'MODEL HC-01', 401, 308);
   ctx.fillStyle = '#ffd34d';
   ctx.font = '600 11px ui-monospace, monospace';
-  ctx.fillText('5 CARDS / BOX', 401, 326);
+  ctx.fillText(`${cardsPerBox} CARDS / BOX`, 401, 326);
 
   return finishTexture(c, maxAniso);
 }
 
 /** Custom printed arcade control console plate with joystick direction arrows & DROP ring */
-export function createControlDeckTexture(maxAniso: number): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(768, 192);
+export function createControlDeckTexture(maxAniso: number, texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(768, 192, texScale);
   ctx.fillStyle = '#1c1f2e';
   ctx.fillRect(0, 0, 768, 192);
 
@@ -601,8 +624,8 @@ export function createControlDeckTexture(maxAniso: number): THREE.CanvasTexture 
 }
 
 /** Boutique terrazzo playfield floor with alignment guide grid & chute hazard stripes */
-export function createPlayfieldDeckTexture(maxAniso: number): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(512, 384);
+export function createPlayfieldDeckTexture(maxAniso: number, texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 384, texScale);
   ctx.fillStyle = '#ece6da';
   ctx.fillRect(0, 0, 512, 384);
 
@@ -677,8 +700,8 @@ export function drawLedCounterCanvas(
 }
 
 /** Subtle frosted-white acrylic etching decal for the front showcase glass */
-export function createGlassDecalTexture(maxAniso: number): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(512, 512);
+export function createGlassDecalTexture(maxAniso: number, texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 512, texScale);
   ctx.clearRect(0, 0, 512, 512);
 
   // Subtle corner L-reticles etched onto the acrylic glass
@@ -720,8 +743,8 @@ export function createGlassDecalTexture(maxAniso: number): THREE.CanvasTexture {
 }
 
 /** Sunlit warm gallery travertine tile floor texture */
-export function createStudioFloorTexture(maxAniso: number): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(512, 512);
+export function createStudioFloorTexture(maxAniso: number, texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 512, texScale);
   ctx.fillStyle = '#e5e0d7';
   ctx.fillRect(0, 0, 512, 512);
 
@@ -762,8 +785,8 @@ export function createStudioFloorTexture(maxAniso: number): THREE.CanvasTexture 
 }
 
 /** Prize chute drop-zone rim graphic */
-export function createChuteSignTexture(maxAniso: number): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(256, 96);
+export function createChuteSignTexture(maxAniso: number, texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 96, texScale);
   ctx.fillStyle = '#181a24';
   ctx.fillRect(0, 0, 256, 96);
   ctx.strokeStyle = '#f0542c';
@@ -779,14 +802,28 @@ export function createChuteSignTexture(maxAniso: number): THREE.CanvasTexture {
 }
 
 /** Soft radial studio contact shadow for grounding the cabinet on the floor */
-export function createContactShadowTexture(): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(256, 256);
+export function createContactShadowTexture(texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 256, texScale);
   const g = ctx.createRadialGradient(128, 128, 18, 128, 128, 124);
   g.addColorStop(0, 'rgba(24, 20, 14, 0.44)');
   g.addColorStop(0.55, 'rgba(24, 20, 14, 0.16)');
   g.addColorStop(1, 'rgba(24, 20, 14, 0)');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 256, 256);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Pre-baked soft ambient-occlusion contact shadow sprite placed beneath each blind box on low-tier/shadowless devices */
+export function createBoxContactShadowTexture(texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(128, 128, texScale);
+  const g = ctx.createRadialGradient(64, 64, 8, 64, 64, 58);
+  g.addColorStop(0, 'rgba(18, 16, 12, 0.42)');
+  g.addColorStop(0.52, 'rgba(18, 16, 12, 0.18)');
+  g.addColorStop(1, 'rgba(18, 16, 12, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
   const tex = new THREE.CanvasTexture(c);
   tex.needsUpdate = true;
   return tex;

@@ -145,20 +145,136 @@ export const RAINBOW_BANDS = [
   '#ff5cc8',
 ] as const;
 
+const decodedImageCache = new Map<string, HTMLImageElement>();
+
+/** Loads and caches an image once so Cabinet + Stage 2 + Album never double-fetch */
+export function loadCachedImage(src: string): Promise<HTMLImageElement> {
+  const existing = decodedImageCache.get(src);
+  if (existing && existing.complete && existing.naturalWidth > 0) {
+    return Promise.resolve(existing);
+  }
+  return new Promise((resolve) => {
+    const img = existing ?? new Image();
+    decodedImageCache.set(src, img);
+    const done = () => resolve(img);
+    img.addEventListener('load', done, { once: true });
+    img.addEventListener('error', done, { once: true });
+    if (!img.src) img.src = src;
+    if (img.complete) resolve(img);
+  });
+}
+
+function warmImageUrl(src: string): HTMLImageElement {
+  const existing = decodedImageCache.get(src);
+  if (existing) return existing;
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = src;
+  decodedImageCache.set(src, img);
+  img.decode?.().catch(() => {});
+  return img;
+}
+
+/** First-paint Sparkle mascot layers (6 images: 4 core blind-box face layers + 2 tear expressions) */
+export function getSparkleCoreUrls(): string[] {
+  return [
+    ART.sparkle.body,
+    ART.sparkle.eyes[0][3],
+    ART.sparkle.eyes[1][3],
+    ART.sparkle.mouth[3],
+  ];
+}
+
+export function getSparkleExtraUrls(): string[] {
+  return [
+    ...(ART.sparkle.ouch ? [ART.sparkle.ouch[3]] : []),
+    ...(ART.sparkle.sweat ? [ART.sparkle.sweat[3]] : []),
+  ];
+}
+
+/** First-paint cabinet front showcase poster bodies (5 character bodies) */
+export function getPosterBodyUrls(): string[] {
+  return CARD_DATA.map((c) => ART[c.key].body);
+}
+
+/** Remaining 20 layered facial sprites used only in Stage 2 unboxing / Collection Album */
+export function getDeferredStage2ArtUrls(): string[] {
+  const urls: string[] = [...getSparkleExtraUrls()];
+  for (const c of CARD_DATA) {
+    const a = ART[c.key];
+    urls.push(...a.eyes.map((e) => e[3]), a.mouth[3]);
+    if (a.joy) urls.push(a.joy[3]);
+  }
+  return urls;
+}
+
+/**
+ * Progressively preheats Stage 2 character facial layers during browser idle time
+ * (2 sprites per idle slice) so first paint & 3D claw startup stay fast and jank-free.
+ */
+export function scheduleIdleStage2ArtPreheat(): () => void {
+  const queue = getDeferredStage2ArtUrls().filter((u) => !decodedImageCache.has(u));
+  if (queue.length === 0) return () => {};
+
+  let cancelled = false;
+  let idleId: number | null = null;
+  let timerId: number | null = null;
+
+  const ric = (
+    window as Window & {
+      requestIdleCallback?: (cb: (deadline: { timeRemaining: () => number }) => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    }
+  ).requestIdleCallback;
+  const cic = (
+    window as Window & {
+      cancelIdleCallback?: (id: number) => void;
+    }
+  ).cancelIdleCallback;
+
+  const pump = (deadline?: { timeRemaining: () => number }) => {
+    if (cancelled) return;
+    let batch = 0;
+    while (queue.length > 0 && batch < 2 && (!deadline || deadline.timeRemaining() > 4)) {
+      const nextUrl = queue.shift()!;
+      warmImageUrl(nextUrl);
+      batch += 1;
+    }
+    if (queue.length > 0 && !cancelled) {
+      scheduleNext();
+    }
+  };
+
+  const scheduleNext = () => {
+    if (typeof ric === 'function') {
+      idleId = ric((deadline) => pump(deadline), { timeout: 1500 });
+    } else {
+      timerId = window.setTimeout(() => pump(), 220);
+    }
+  };
+
+  // Defer slightly past initial 3D first paint so WebGL startup & cabinet hydration finish first
+  timerId = window.setTimeout(() => {
+    if (!cancelled) scheduleNext();
+  }, 900);
+
+  return () => {
+    cancelled = true;
+    if (idleId !== null && typeof cic === 'function') cic(idleId);
+    if (timerId !== null) window.clearTimeout(timerId);
+  };
+}
+
+/** Immediately warms any remaining Stage 2 sprites right when a box is caught or Stage 2 opens */
+export function preheatStage2ArtNow(): HTMLImageElement[] {
+  const allUrls = [
+    ...getSparkleCoreUrls(),
+    ...getPosterBodyUrls(),
+    ...getDeferredStage2ArtUrls(),
+  ];
+  return allUrls.map(warmImageUrl);
+}
+
 export function preloadCharacterArt(): HTMLImageElement[] {
-  return Object.values(ART)
-    .flatMap((a) => [
-      a.body,
-      ...a.eyes.map((e) => e[3]),
-      a.mouth[3],
-      ...(a.joy ? [a.joy[3]] : []),
-      ...(a.ouch ? [a.ouch[3]] : []),
-      ...(a.sweat ? [a.sweat[3]] : []),
-    ])
-    .map((src) => {
-      const img = new Image();
-      img.src = src;
-      img.decode().catch(() => {});
-      return img;
-    });
+  return preheatStage2ArtNow();
 }

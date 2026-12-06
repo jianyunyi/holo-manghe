@@ -2,11 +2,19 @@ import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { PACK_SKINS, RAINBOW_BANDS, type PackSkin } from '../../data/art';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import {
+  RAINBOW_BANDS,
+  preheatStage2ArtNow,
+  scheduleIdleStage2ArtPreheat,
+  type PackSkin,
+} from '../../data/art';
+import { DEFAULT_CONFIG, type AppConfig } from '../../data/config';
 import { AudioEngine } from '../audio';
 import {
   createBackWallTexture,
   createBlindBoxMaterials,
+  createBoxContactShadowTexture,
   createCabinetSideTexture,
   createChuteSignTexture,
   createContactShadowTexture,
@@ -17,7 +25,8 @@ import {
   createPlayfieldDeckTexture,
   createStudioFloorTexture,
   drawLedCounterCanvas,
-  loadCabinetArtAssets,
+  loadPosterCharacterAssets,
+  loadSparkleMascotAssets,
   type BlindBoxMaterialSet,
 } from './textures';
 
@@ -46,6 +55,7 @@ export interface ClawController {
   restock: () => void;
   setMuted: (muted: boolean) => void;
   setCaughtDisplay: (caught: number) => void;
+  applyConfig: (config: AppConfig) => void;
   setPaused: (paused: boolean) => void;
   getSnapshot: () => ClawStateSnapshot;
   destroy: () => void;
@@ -89,6 +99,43 @@ const CAMERA_PRESETS: Record<CameraPreset, { pos: [number, number, number]; targ
   top: { pos: [0.08, 7.65, 4.35], target: [0, 2.52, 0.1] },
 };
 
+/** Adapts camera distance & vertical framing smoothly for portrait mobile / narrow viewports */
+function getResponsivePreset(
+  preset: CameraPreset,
+  aspect: number
+): { pos: [number, number, number]; target: [number, number, number] } {
+  const base = CAMERA_PRESETS[preset];
+  if (aspect >= 1.05) return base;
+
+  const safeAspect = Math.max(0.42, aspect);
+  if (preset === 'front') {
+    const scale = THREE.MathUtils.clamp(1.06 / safeAspect, 1, 1.98);
+    return {
+      pos: [base.pos[0] * 0.7, base.pos[1] - (scale - 1) * 0.35, base.pos[2] * scale],
+      target: [0, base.target[1] - (scale - 1) * 0.68, 0],
+    };
+  }
+  const scale = THREE.MathUtils.clamp(1.02 / safeAspect, 1, 1.72);
+  const dx = base.pos[0] - base.target[0];
+  const dy = base.pos[1] - base.target[1];
+  const dz = base.pos[2] - base.target[2];
+  const ty = base.target[1] - (scale - 1) * 0.45;
+  return {
+    pos: [base.target[0] + dx * scale, ty + dy * scale, base.target[2] + dz * scale],
+    target: [base.target[0], ty, base.target[2]],
+  };
+}
+
+function pulseHaptic(pattern: number | number[]) {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    // ignore unsupported vibration APIs
+  }
+}
+
 const _vec3A = new THREE.Vector3();
 const _vec3B = new THREE.Vector3();
 const _camTargetPos = new THREE.Vector3();
@@ -101,18 +148,81 @@ const _diffQuat = new THREE.Quaternion();
 const _axis = new THREE.Vector3();
 const _euler = new THREE.Euler();
 
-function detectSoftwareGl(): boolean {
+type QualityTier = 'high' | 'medium' | 'low';
+
+interface QualityProfile {
+  tier: QualityTier;
+  isSoftwareGl: boolean;
+  pixelRatioCap: number;
+  texScale: number;
+  shadowsEnabled: boolean;
+  shadowMapSize: number;
+  anisotropyCap: number;
+  antialias: boolean;
+}
+
+/**
+ * Classifies runtime GPU & device capability into 3 tiers (high / medium / low)
+ * using WebGL renderer string, pointer type, CPU cores, and devicePixelRatio.
+ */
+function detectQualityProfile(handheld: boolean): QualityProfile {
+  let gpu = '';
+  let isSoftwareGl = true;
   try {
     const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param));
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    if (gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+      gpu = String(gl.getParameter(param) || '');
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      isSoftwareGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    }
   } catch {
-    return true;
+    isSoftwareGl = true;
   }
+
+  const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const minViewport = typeof window !== 'undefined' ? Math.min(window.innerWidth, window.innerHeight) : 900;
+  const lowEndMobileGpu = /Adreno \(TM\) [345]|Mali-G[35]|Mali-T|PowerVR|IMG/i.test(gpu);
+  const integratedLaptopGpu = /Intel|UHD|Iris|HD Graphics/i.test(gpu);
+
+  if (isSoftwareGl || (handheld && (lowEndMobileGpu || cores <= 4 || minViewport <= 430))) {
+    return {
+      tier: 'low',
+      isSoftwareGl,
+      pixelRatioCap: 1,
+      texScale: 0.5,
+      shadowsEnabled: false,
+      shadowMapSize: 0,
+      anisotropyCap: 2,
+      antialias: !isSoftwareGl,
+    };
+  }
+
+  if (handheld || integratedLaptopGpu || cores <= 6 || dpr <= 1.25) {
+    return {
+      tier: 'medium',
+      isSoftwareGl: false,
+      pixelRatioCap: 1.5,
+      texScale: 0.75,
+      shadowsEnabled: true,
+      shadowMapSize: 512,
+      anisotropyCap: 4,
+      antialias: true,
+    };
+  }
+
+  return {
+    tier: 'high',
+    isSoftwareGl: false,
+    pixelRatioCap: 2,
+    texScale: 1,
+    shadowsEnabled: true,
+    shadowMapSize: 1024,
+    anisotropyCap: 8,
+    antialias: true,
+  };
 }
 
 /** Creates a sculpted 4-point beveled star geometry for the top Holo marquee crest */
@@ -179,25 +289,34 @@ export function createClawEngine(
   callbacks: {
     onStateChange: (snap: ClawStateSnapshot) => void;
     onBoxCaught: (skin: PackSkin) => void;
-  }
+  },
+  initialConfig: AppConfig = DEFAULT_CONFIG
 ): ClawController {
-  const isSoftwareGl = detectSoftwareGl();
+  let activeConfig: AppConfig = initialConfig;
   const handheld = window.matchMedia('(pointer: coarse)').matches;
+  const quality = detectQualityProfile(handheld);
+  const isSoftwareGl = quality.isSoftwareGl;
+  const shadowsEnabled = quality.shadowsEnabled;
+  const texScale = quality.texScale;
   const audio = new AudioEngine(handheld, initialMuted);
 
   // ---------- Three.js Studio PBR Renderer ----------
   const renderer = new THREE.WebGLRenderer({
-    antialias: !isSoftwareGl,
+    antialias: quality.antialias,
     powerPreference: 'high-performance',
     alpha: false,
   });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.96;
-  renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-  renderer.shadowMap.enabled = !isSoftwareGl;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap));
+  renderer.shadowMap.enabled = shadowsEnabled;
+  if (shadowsEnabled) {
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  }
+  const initW = container.clientWidth || window.innerWidth;
+  const initH = Math.max(1, container.clientHeight || window.innerHeight);
+  renderer.setSize(initW, initH);
 
   const canvas = renderer.domElement;
   canvas.style.display = 'block';
@@ -207,7 +326,7 @@ export function createClawEngine(
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color('#e4dfd7');
-  scene.fog = new THREE.Fog('#e4dfd7', 16, 32);
+  scene.fog = new THREE.Fog('#e4dfd7', 20, 42);
 
   // Mandatory RoomEnvironment for studio metal/glass reflections
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -215,25 +334,24 @@ export function createClawEngine(
   scene.environment = envTex;
   pmrem.dispose();
 
-  const camera = new THREE.PerspectiveCamera(
-    38,
-    (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight),
-    0.1,
-    60
-  );
-  camera.position.set(...CAMERA_PRESETS.front.pos);
+  let currentPreset: CameraPreset = 'front';
+  const initAspect = initW / initH;
+  const initCam = getResponsivePreset('front', initAspect);
+
+  const camera = new THREE.PerspectiveCamera(38, initAspect, 0.1, 70);
+  camera.position.set(...initCam.pos);
 
   const controls = new OrbitControls(camera, canvas);
   controls.enablePan = false;
   controls.enableDamping = !isSoftwareGl;
   controls.dampingFactor = 0.07;
   controls.minDistance = 4.6;
-  controls.maxDistance = 13.8;
+  controls.maxDistance = 26;
   controls.minPolarAngle = 0.28;
   controls.maxPolarAngle = Math.PI * 0.49;
   controls.minAzimuthAngle = -Math.PI * 0.56;
   controls.maxAzimuthAngle = Math.PI * 0.56;
-  controls.target.set(...CAMERA_PRESETS.front.target);
+  controls.target.set(...initCam.target);
   controls.update();
 
   let cameraTransitioning = false;
@@ -247,9 +365,9 @@ export function createClawEngine(
 
   const keyLight = new THREE.DirectionalLight('#fff3e0', 1.32);
   keyLight.position.set(5.5, 9.8, 6.8);
-  if (!isSoftwareGl) {
+  if (shadowsEnabled && quality.shadowMapSize > 0) {
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize);
     keyLight.shadow.camera.left = -4.8;
     keyLight.shadow.camera.right = 4.8;
     keyLight.shadow.camera.top = 7.5;
@@ -287,17 +405,17 @@ export function createClawEngine(
     return t;
   };
 
-  const maxAniso = renderer.capabilities.getMaxAnisotropy();
+  const maxAniso = Math.min(quality.anisotropyCap, renderer.capabilities.getMaxAnisotropy());
 
   // ---------- Boutique Gallery Studio Floor & Plinth ----------
-  const studioFloorTex = trackTex(createStudioFloorTexture(maxAniso));
+  const studioFloorTex = trackTex(createStudioFloorTexture(maxAniso, texScale));
   const studioFloor = new THREE.Mesh(
     trackGeo(new THREE.CircleGeometry(22, 48)),
     trackMat(new THREE.MeshStandardMaterial({ map: studioFloorTex, roughness: 0.88, metalness: 0.02 }))
   );
   studioFloor.rotation.x = -Math.PI / 2;
   studioFloor.position.y = 0;
-  studioFloor.receiveShadow = !isSoftwareGl;
+  studioFloor.receiveShadow = shadowsEnabled;
   scene.add(studioFloor);
 
   // Subtle circular showroom runner mat grounding the machine
@@ -306,10 +424,10 @@ export function createClawEngine(
     trackMat(new THREE.MeshStandardMaterial({ color: '#dcd5c8', roughness: 0.94, metalness: 0.01 }))
   );
   showroomMat.position.set(0, 0.012, 0.16);
-  showroomMat.receiveShadow = !isSoftwareGl;
+  showroomMat.receiveShadow = shadowsEnabled;
   scene.add(showroomMat);
 
-  const shadowTex = trackTex(createContactShadowTexture());
+  const shadowTex = trackTex(createContactShadowTexture(texScale));
   const contactShadow = new THREE.Mesh(
     trackGeo(new THREE.PlaneGeometry(5.5, 4.7)),
     trackMat(
@@ -317,7 +435,7 @@ export function createClawEngine(
         map: shadowTex,
         transparent: true,
         depthWrite: false,
-        opacity: 0.68,
+        opacity: shadowsEnabled ? 0.64 : 0.78,
       })
     )
   );
@@ -416,15 +534,15 @@ export function createClawEngine(
   // Right main pedestal section (x: -0.50 .. 1.63)
   const baseBodyRight = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.13, 1.72, 2.46)), matCabinet);
   baseBodyRight.position.set(0.565, 0.99, 0);
-  baseBodyRight.castShadow = !isSoftwareGl;
-  baseBodyRight.receiveShadow = !isSoftwareGl;
+  baseBodyRight.castShadow = shadowsEnabled;
+  baseBodyRight.receiveShadow = shadowsEnabled;
   cabinet.add(baseBodyRight);
 
   // Back-left pedestal section behind the prize chute (x: -1.63 .. -0.50, z: -1.23 .. 0.21)
   const baseBodyBackLeft = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.13, 1.72, 1.44)), matCabinet);
   baseBodyBackLeft.position.set(-1.065, 0.99, -0.51);
-  baseBodyBackLeft.castShadow = !isSoftwareGl;
-  baseBodyBackLeft.receiveShadow = !isSoftwareGl;
+  baseBodyBackLeft.castShadow = shadowsEnabled;
+  baseBodyBackLeft.receiveShadow = shadowsEnabled;
   cabinet.add(baseBodyBackLeft);
 
   // Lower floor & outer walls wrapping the front-left chute shaft (leaves top open at y=1.86 & front clear for pickup bay!)
@@ -473,7 +591,9 @@ export function createClawEngine(
   cabinet.add(waistRight);
 
   // Left & Right Boutique Pop-Art Side Decal Panels
-  const sideTex = trackTex(createCabinetSideTexture(maxAniso));
+  const sideTex = trackTex(
+    createCabinetSideTexture(maxAniso, activeConfig.cabinet, activeConfig.gacha.cardsPerBox, texScale)
+  );
   const sideDecalMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: sideTex,
@@ -501,7 +621,7 @@ export function createClawEngine(
 
   const posterMat = trackMat(
     new THREE.MeshStandardMaterial({
-      map: trackTex(createFrontPosterTexture([], maxAniso)),
+      map: trackTex(createFrontPosterTexture([], maxAniso, activeConfig.cabinet, texScale)),
       roughness: 0.62,
       metalness: 0.0,
       envMapIntensity: 0.22,
@@ -573,7 +693,7 @@ export function createClawEngine(
   // 6. Protruding Sculpted Control Console Deck + Live 7-Segment LED + Lathe Boot Joystick + Glowing Drop Button
   const deckBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.84, 0.26, 0.72)), matCabinet);
   deckBody.position.set(0, 1.62, 1.56);
-  deckBody.castShadow = !isSoftwareGl;
+  deckBody.castShadow = shadowsEnabled;
   cabinet.add(deckBody);
 
   // Brushed champagne front wrist-rest lip on control deck
@@ -581,19 +701,23 @@ export function createClawEngine(
   deckLip.position.set(0, 1.72, 1.9);
   cabinet.add(deckLip);
 
-  // Continuous 7-color holo rainbow accent stripe across front face of control deck
+  // Continuous 7-color holo rainbow accent stripe across front face of control deck (1 InstancedMesh draw call!)
   const stripeW = 2.74 / RAINBOW_BANDS.length;
+  const stripeGeo = trackGeo(new THREE.BoxGeometry(stripeW + 0.005, 0.05, 0.03));
+  const stripeMat = trackMat(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.3, metalness: 0.05 }));
+  const stripeInst = new THREE.InstancedMesh(stripeGeo, stripeMat, RAINBOW_BANDS.length);
   RAINBOW_BANDS.forEach((col, i) => {
-    const seg = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(stripeW + 0.005, 0.05, 0.03)),
-      trackMat(new THREE.MeshStandardMaterial({ color: col, roughness: 0.3, metalness: 0.05 }))
-    );
-    seg.position.set(-1.37 + stripeW * (i + 0.5), 1.58, 1.92);
-    cabinet.add(seg);
+    _dummyMat.makeTranslation(-1.37 + stripeW * (i + 0.5), 1.58, 1.92);
+    stripeInst.setMatrixAt(i, _dummyMat);
+    stripeInst.setColorAt(i, _bulbColor.set(col));
   });
+  stripeInst.instanceMatrix.needsUpdate = true;
+  if (stripeInst.instanceColor) stripeInst.instanceColor.needsUpdate = true;
+  stripeInst.computeBoundingSphere();
+  cabinet.add(stripeInst);
 
   // Custom printed control deck top plate
-  const controlDeckTex = trackTex(createControlDeckTexture(maxAniso));
+  const controlDeckTex = trackTex(createControlDeckTexture(maxAniso, texScale));
   const deckPlate = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(2.66, 0.04, 0.58)),
     [
@@ -688,19 +812,19 @@ export function createClawEngine(
   cabinet.add(miniBtnCap);
 
   // 7. Terrazzo Playfield Deck with True Open Prize Chute Shaft + Acrylic Guard Collar
-  const playfieldTex = trackTex(createPlayfieldDeckTexture(maxAniso));
+  const playfieldTex = trackTex(createPlayfieldDeckTexture(maxAniso, texScale));
   const deckFloorMat = trackMat(new THREE.MeshStandardMaterial({ map: playfieldTex, roughness: 0.72, metalness: 0.04 }));
 
   // Visually match the 2 non-overlapping physical slabs so you genuinely see DOWN into the dark prize shaft!
   const floorRightW = 2.02;
   const deckRight = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(floorRightW, 0.04, 2.26)), deckFloorMat);
   deckRight.position.set(0.51, FLOOR_Y - 0.02, 0);
-  deckRight.receiveShadow = !isSoftwareGl;
+  deckRight.receiveShadow = shadowsEnabled;
   cabinet.add(deckRight);
 
   const deckBackLeft = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.02, 0.04, 1.38)), deckFloorMat);
   deckBackLeft.position.set(-1.01, FLOOR_Y - 0.02, -0.44);
-  deckBackLeft.receiveShadow = !isSoftwareGl;
+  deckBackLeft.receiveShadow = shadowsEnabled;
   cabinet.add(deckBackLeft);
 
   // Dark chute interior shaft walls cleanly inset inside the open shaft (zero coplanar Z-fighting)
@@ -731,11 +855,11 @@ export function createClawEngine(
   shaftBottom.position.set(CHUTE_X, FLOOR_Y - 1.16, CHUTE_Z);
   cabinet.add(shaftBottom);
 
-  // Flush chamfered brass-coral frame outlining the open drop hole in the playfield
-  const holeRimBack = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(CHUTE_W + 0.06, 0.025, 0.035)), matCoral);
+  // Flush chamfered coral-glow frame outlining the open drop hole in the playfield (batches with matCoralGlow!)
+  const holeRimBack = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(CHUTE_W + 0.06, 0.025, 0.035)), matCoralGlow);
   holeRimBack.position.set(CHUTE_X, FLOOR_Y + 0.005, CHUTE_Z - CHUTE_D / 2);
   cabinet.add(holeRimBack);
-  const holeRimRight = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.035, 0.025, CHUTE_D + 0.06)), matCoral);
+  const holeRimRight = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.035, 0.025, CHUTE_D + 0.06)), matCoralGlow);
   holeRimRight.position.set(CHUTE_X + CHUTE_W / 2, FLOOR_Y + 0.005, CHUTE_Z);
   cabinet.add(holeRimRight);
 
@@ -771,7 +895,7 @@ export function createClawEngine(
   chuteRimBack.position.set(CHUTE_X, FLOOR_Y + 0.45, CHUTE_Z - CHUTE_D / 2 - 0.02);
   cabinet.add(chuteRimBack);
 
-  const chuteSignTex = trackTex(createChuteSignTexture(maxAniso));
+  const chuteSignTex = trackTex(createChuteSignTexture(maxAniso, texScale));
   const chuteSign = new THREE.Mesh(
     trackGeo(new THREE.PlaneGeometry(0.68, 0.22)),
     trackMat(new THREE.MeshStandardMaterial({ map: chuteSignTex, roughness: 0.35 }))
@@ -793,7 +917,7 @@ export function createClawEngine(
   for (const [px, pz] of pillarCoords) {
     const p = new THREE.Mesh(pillarGeo, matChampagne);
     p.position.set(px, 3.55, pz);
-    p.castShadow = !isSoftwareGl;
+    p.castShadow = shadowsEnabled;
     cabinet.add(p);
 
     // Warm interior showroom LED light tube tucked along inner corner of every column
@@ -811,19 +935,19 @@ export function createClawEngine(
     }
   }
 
-  const backWallTex = trackTex(createBackWallTexture(maxAniso));
+  const backWallTex = trackTex(createBackWallTexture(maxAniso, texScale));
   const backPanel = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(3.04, 3.38, 0.08)),
     trackMat(new THREE.MeshStandardMaterial({ map: backWallTex, roughness: 0.78, metalness: 0.02, envMapIntensity: 0.22 }))
   );
   backPanel.position.set(0, 3.54, -1.16);
-  backPanel.receiveShadow = !isSoftwareGl;
+  backPanel.receiveShadow = shadowsEnabled;
   cabinet.add(backPanel);
 
   // 9. Illuminated Marquee Canopy + Chasing Instanced Bulbs + Sculpted 3D Holo Star Mascot Crest!
   const canopyBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.42, 0.74, 2.62)), matCabinet);
   canopyBody.position.set(0, 5.58, 0);
-  canopyBody.castShadow = !isSoftwareGl;
+  canopyBody.castShadow = shadowsEnabled;
   cabinet.add(canopyBody);
 
   const canopyCrown = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.5, 0.1, 2.7)), matChampagne);
@@ -834,21 +958,19 @@ export function createClawEngine(
   marqueeBezel.position.set(0, 5.58, 1.31);
   cabinet.add(marqueeBezel);
 
-  const marqueeTex = trackTex(createMarqueeTexture(maxAniso));
-  const marqueePanel = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(3.04, 0.56)),
-    trackMat(
-      new THREE.MeshStandardMaterial({
-        map: marqueeTex,
-        emissiveMap: marqueeTex,
-        emissive: '#ffffff',
-        emissiveIntensity: 0.52,
-        roughness: 0.86,
-        metalness: 0.0,
-        envMapIntensity: 0.1,
-      })
-    )
+  const marqueeTex = trackTex(createMarqueeTexture(maxAniso, activeConfig.cabinet, texScale));
+  const marqueeMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: marqueeTex,
+      emissiveMap: marqueeTex,
+      emissive: '#ffffff',
+      emissiveIntensity: 0.52,
+      roughness: 0.86,
+      metalness: 0.0,
+      envMapIntensity: 0.1,
+    })
   );
+  const marqueePanel = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(3.04, 0.56)), marqueeMat);
   marqueePanel.position.set(0, 5.58, 1.34);
   cabinet.add(marqueePanel);
 
@@ -878,13 +1000,14 @@ export function createClawEngine(
   cabinet.add(bulbInst);
 
   // Sculpted 3D Holo Star Mascot Crest perched proudly on the roof crown!
+  // Mount static plinth directly on cabinet so it batches right into matChampagne!
+  const crestPlinth = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.32, 0.42, 0.1, 24)), matChampagne);
+  crestPlinth.position.set(0, 6.08, 0.55);
+  cabinet.add(crestPlinth);
+
   const crestGroup = new THREE.Group();
   crestGroup.position.set(0, 6.03, 0.55);
   cabinet.add(crestGroup);
-
-  const crestPlinth = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.32, 0.42, 0.1, 24)), matChampagne);
-  crestPlinth.position.y = 0.05;
-  crestGroup.add(crestPlinth);
 
   const starPivot = new THREE.Group();
   starPivot.position.y = 0.42;
@@ -929,7 +1052,7 @@ export function createClawEngine(
   frontGlass.renderOrder = 6;
   cabinet.add(frontGlass);
 
-  const glassDecalTex = trackTex(createGlassDecalTexture(maxAniso));
+  const glassDecalTex = trackTex(createGlassDecalTexture(maxAniso, texScale));
   const frontGlassDecal = new THREE.Mesh(
     trackGeo(new THREE.PlaneGeometry(2.94, 3.3)),
     trackMat(
@@ -964,6 +1087,87 @@ export function createClawEngine(
     rail.rotation.x = Math.PI / 2;
     rail.position.set(rx, GANTRY_Y + 0.12, 0);
     cabinet.add(rail);
+  }
+
+  // ---------- Performance Optimization: Merge Static Cabinet Meshes by Shared Material ----------
+  // Compresses 70+ individual static cabinet parts (columns, trims, rails, shaft walls, deck slabs, decals & acrylic)
+  // into minimal per-material merged meshes!
+  {
+    const batchableMats = new Set<THREE.Material>([
+      matCabinet,
+      matChampagne,
+      matBrass,
+      matChrome,
+      matCabinetSlate,
+      matShaftDark,
+      matLedStrip,
+      matCoralGlow,
+      matCoral,
+      matRubber,
+      deckFloorMat,
+      sideDecalMat,
+      matGlass,
+      chuteWallMat,
+    ]);
+    const buckets = new Map<
+      THREE.Material,
+      { geos: THREE.BufferGeometry[]; castShadow: boolean; receiveShadow: boolean; renderOrder: number }
+    >();
+    const toRemove: THREE.Mesh[] = [];
+
+    for (const child of cabinet.children) {
+      if (
+        !(child instanceof THREE.Mesh) ||
+        child instanceof THREE.InstancedMesh ||
+        child === dropBtnMesh ||
+        Array.isArray(child.material) ||
+        !batchableMats.has(child.material)
+      ) {
+        continue;
+      }
+      child.updateMatrix();
+      const nonIndexed = child.geometry.index ? child.geometry.toNonIndexed() : child.geometry.clone();
+      nonIndexed.applyMatrix4(child.matrix);
+      // Normalize attributes to position + normal + uv for clean mergeGeometries compatibility
+      for (const attrName of Object.keys(nonIndexed.attributes)) {
+        if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv') {
+          nonIndexed.deleteAttribute(attrName);
+        }
+      }
+      if (!nonIndexed.getAttribute('normal')) {
+        nonIndexed.computeVertexNormals();
+      }
+      if (!nonIndexed.getAttribute('uv')) {
+        const count = nonIndexed.getAttribute('position').count;
+        nonIndexed.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+      }
+      let bucket = buckets.get(child.material);
+      if (!bucket) {
+        bucket = { geos: [], castShadow: false, receiveShadow: false, renderOrder: child.renderOrder };
+        buckets.set(child.material, bucket);
+      }
+      bucket.geos.push(nonIndexed);
+      bucket.castShadow = bucket.castShadow || child.castShadow;
+      bucket.receiveShadow = bucket.receiveShadow || child.receiveShadow;
+      bucket.renderOrder = Math.max(bucket.renderOrder, child.renderOrder);
+      toRemove.push(child);
+    }
+
+    for (const m of toRemove) {
+      cabinet.remove(m);
+    }
+    for (const [mat, bucket] of buckets.entries()) {
+      const merged = mergeGeometries(bucket.geos, false);
+      bucket.geos.forEach((g) => g.dispose());
+      if (merged) {
+        trackGeo(merged);
+        const mergedMesh = new THREE.Mesh(merged, mat);
+        mergedMesh.castShadow = bucket.castShadow && shadowsEnabled;
+        mergedMesh.receiveShadow = bucket.receiveShadow && shadowsEnabled;
+        mergedMesh.renderOrder = bucket.renderOrder;
+        cabinet.add(mergedMesh);
+      }
+    }
   }
 
   const bridgeGroup = new THREE.Group();
@@ -1132,7 +1336,7 @@ export function createClawEngine(
 
   // ---------- Real 3D Rigid-Body Physics World (cannon-es) ----------
   const world = new CANNON.World({
-    gravity: new CANNON.Vec3(0, -14.5, 0),
+    gravity: new CANNON.Vec3(0, activeConfig.physics.gravity, 0),
   });
   world.broadphase = new CANNON.SAPBroadphase(world);
   world.allowSleep = true;
@@ -1199,9 +1403,38 @@ export function createClawEngine(
   const boxGroup = new THREE.Group();
   scene.add(boxGroup);
 
+  // Pre-baked soft contact shadow pool for blind boxes when real-time shadows are disabled (low-tier/mobile GPU)
+  let boxShadowInst: THREE.InstancedMesh | null = null;
+  if (!shadowsEnabled) {
+    const boxShadowGeo = trackGeo(new THREE.PlaneGeometry(0.68, 0.56));
+    boxShadowGeo.rotateX(-Math.PI / 2);
+    const boxShadowTex = trackTex(createBoxContactShadowTexture(texScale));
+    const boxShadowMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        map: boxShadowTex,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.72,
+      })
+    );
+    boxShadowInst = new THREE.InstancedMesh(boxShadowGeo, boxShadowMat, 12);
+    boxShadowInst.frustumCulled = false;
+    boxShadowInst.renderOrder = 2;
+    scene.add(boxShadowInst);
+  }
+
   const skinMaterialSets = new Map<string, BlindBoxMaterialSet>();
   let boxes: BlindBoxActor[] = [];
   let mascotImages: HTMLImageElement[] = [];
+  let cachedCharacterImgs: HTMLImageElement[] = [];
+  let cancelIdlePreheat: (() => void) | null = null;
+  let aimDirty = true;
+  let cachedAimResult: {
+    box: BlindBoxActor | null;
+    betweenTwo: boolean;
+    candidates: BoxFootprint[];
+    surfaceY: number;
+  } | null = null;
 
   // 3D confetti burst inside bay on catch
   const confettiGeo = trackGeo(new THREE.BoxGeometry(0.085, 0.085, 0.014));
@@ -1280,13 +1513,38 @@ export function createClawEngine(
   let lastAimKey = '';
 
   function buildSkinMaterials() {
-    for (const skin of PACK_SKINS) {
+    for (const skin of activeConfig.skins) {
       if (skinMaterialSets.has(skin[0])) continue;
-      const set = createBlindBoxMaterials(skin, mascotImages, maxAniso);
+      const set = createBlindBoxMaterials(skin, mascotImages, maxAniso, texScale);
       set.materials.forEach((m) => trackMat(m));
       set.textures.forEach((t) => trackTex(t));
       skinMaterialSets.set(skin[0], set);
     }
+  }
+
+  function syncBoxContactShadows() {
+    if (!boxShadowInst) return;
+    for (let i = 0; i < 12; i++) {
+      const b = boxes[i];
+      if (!b || b.state !== 'active') {
+        _dummyMat.makeScale(0, 0, 0);
+        boxShadowInst.setMatrixAt(i, _dummyMat);
+        continue;
+      }
+      const overChute =
+        b.body.position.x < CHUTE_X + CHUTE_W / 2 + 0.04 &&
+        b.body.position.z > CHUTE_Z - CHUTE_D / 2 - 0.04;
+      const clearance = Math.max(0, b.body.position.y - BOX_H * 0.5 - FLOOR_Y);
+      if (overChute || clearance > 1.25) {
+        _dummyMat.makeScale(0, 0, 0);
+      } else {
+        const s = THREE.MathUtils.clamp(1 - clearance * 0.65, 0.25, 1.05);
+        _dummyMat.makeTranslation(b.body.position.x, FLOOR_Y + 0.008, b.body.position.z);
+        _dummyMat.scale(_vec3B.set(s, 1, s));
+      }
+      boxShadowInst.setMatrixAt(i, _dummyMat);
+    }
+    boxShadowInst.instanceMatrix.needsUpdate = true;
   }
 
   function getSnapshot(statusMessage = lastStatusText): ClawStateSnapshot {
@@ -1333,7 +1591,8 @@ export function createClawEngine(
     heldBox = null;
     buildSkinMaterials();
 
-    const deck: PackSkin[] = [...PACK_SKINS, ...PACK_SKINS];
+    const activeSkins = activeConfig.skins.length > 0 ? activeConfig.skins : DEFAULT_CONFIG.skins;
+    const deck: PackSkin[] = [...activeSkins, ...activeSkins];
     for (let i = deck.length - 1; i > 0; i--) {
       const j = (Math.random() * (i + 1)) | 0;
       [deck[i], deck[j]] = [deck[j], deck[i]];
@@ -1345,14 +1604,14 @@ export function createClawEngine(
       const skin = deck[idx % deck.length];
       const mats = skinMaterialSets.get(skin[0])!.materials;
       const mesh = new THREE.Mesh(boxGeo, mats);
-      mesh.castShadow = !isSoftwareGl;
-      mesh.receiveShadow = !isSoftwareGl;
+      mesh.castShadow = shadowsEnabled;
+      mesh.receiveShadow = shadowsEnabled;
 
       const baseY = FLOOR_Y + BOX_H / 2 + slot.yTier * (BOX_H + 0.02);
       const spawnY = rainFromAbove ? baseY + 0.75 + idx * 0.14 : baseY + 0.015;
 
       const body = new CANNON.Body({
-        mass: 0.48,
+        mass: activeConfig.physics.boxMass,
         material: matPhysBox,
         shape: new CANNON.Box(boxHalfExtents),
         position: new CANNON.Vec3(slot.x, spawnY, slot.z),
@@ -1404,26 +1663,23 @@ export function createClawEngine(
       audio.restock();
     }
 
+    syncBoxContactShadows();
+    aimDirty = true;
     emitSnapshot('Ready — align the claw and drop');
   }
 
-  // Populate initial boxes and asynchronously hydrate Blender character art onto boxes + front poster
+  // Populate initial boxes, then prioritize first-paint assets:
+  // 1) Sparkle mascot (4 core images for 3D blind boxes) -> hydrate boxes immediately
+  // 2) Front showcase poster (5 character bodies) -> hydrate poster immediately
+  // 3) Remaining 20 Stage 2 layered character facial sprites -> defer to requestIdleCallback!
   populateBoxes(false);
-  loadCabinetArtAssets().then((assets) => {
+
+  const sparkleReady = loadSparkleMascotAssets().then((mascot) => {
     if (destroyed) return;
-    mascotImages = assets.mascot;
-
-    // Hydrate collector lineup poster with real character renders
-    const newPosterTex = trackTex(createFrontPosterTexture(assets.characters, maxAniso));
-    const oldPosterTex = posterMat.map;
-    posterMat.map = newPosterTex;
-    posterMat.needsUpdate = true;
-    oldPosterTex?.dispose();
-
-    // Hydrate all 6 blind box colorways with authentic Sparkle mascot layers
-    for (const skin of PACK_SKINS) {
+    mascotImages = mascot;
+    for (const skin of activeConfig.skins) {
       const old = skinMaterialSets.get(skin[0]);
-      const fresh = createBlindBoxMaterials(skin, mascotImages, maxAniso);
+      const fresh = createBlindBoxMaterials(skin, mascotImages, maxAniso, texScale);
       fresh.materials.forEach((m) => trackMat(m));
       fresh.textures.forEach((t) => trackTex(t));
       skinMaterialSets.set(skin[0], fresh);
@@ -1435,6 +1691,23 @@ export function createClawEngine(
         old.textures.forEach((t) => t.dispose());
       }
     }
+  });
+
+  const posterReady = loadPosterCharacterAssets().then((characters) => {
+    if (destroyed) return;
+    cachedCharacterImgs = characters;
+    const newPosterTex = trackTex(
+      createFrontPosterTexture(cachedCharacterImgs, maxAniso, activeConfig.cabinet, texScale)
+    );
+    const oldPosterTex = posterMat.map;
+    posterMat.map = newPosterTex;
+    posterMat.needsUpdate = true;
+    oldPosterTex?.dispose();
+  });
+
+  Promise.all([sparkleReady, posterReady]).then(() => {
+    if (destroyed) return;
+    cancelIdlePreheat = scheduleIdleStage2ArtPreheat();
   });
 
   function setHubColor(hex: string) {
@@ -1521,6 +1794,7 @@ export function createClawEngine(
     if (phase !== 'ready' || paused || pendingWinSkin) return;
     btnPress = 1;
     audio.tick();
+    pulseHaptic(12);
 
     const { box, betweenTwo, surfaceY } = findBoxUnderClaw();
     // Always stop cleanly at the highest box shoulder inside the claw's descent cylinder (never plunge through two boxes!)
@@ -1541,7 +1815,8 @@ export function createClawEngine(
   function setCameraPreset(preset: CameraPreset) {
     audio.wake();
     audio.tick();
-    const p = CAMERA_PRESETS[preset];
+    currentPreset = preset;
+    const p = getResponsivePreset(preset, camera.aspect);
     _camTargetPos.set(...p.pos);
     _camTargetLook.set(...p.target);
     cameraTransitioning = true;
@@ -1592,10 +1867,18 @@ export function createClawEngine(
   const onResize = () => {
     const w = container.clientWidth || window.innerWidth;
     const h = Math.max(1, container.clientHeight || window.innerHeight);
+    const prevPortrait = camera.aspect < 1.05;
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     renderer.setSize(w, h);
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap));
+    const nowPortrait = camera.aspect < 1.05;
+    if (prevPortrait !== nowPortrait || nowPortrait) {
+      const p = getResponsivePreset(currentPreset, camera.aspect);
+      _camTargetPos.set(...p.pos);
+      _camTargetLook.set(...p.target);
+      cameraTransitioning = true;
+    }
   };
   window.addEventListener('resize', onResize);
 
@@ -1639,6 +1922,9 @@ export function createClawEngine(
     winDelayTimer = 0;
     phase = 'celebrating';
     audio.chuteWin();
+    pulseHaptic([16, 40, 26]);
+    // Immediately warm any remaining Stage 2 character layers during the 0.85s chute celebration!
+    preheatStage2ArtNow();
     pickupDoorVel = -8.2;
     spawnBayConfetti(CHUTE_X, FLOOR_Y + 0.55, CHUTE_Z);
     caughtDisplayCount += 1;
@@ -1689,7 +1975,7 @@ export function createClawEngine(
 
     // 4. Claw state machine
     if (phase === 'ready') {
-      const speed = 1.65;
+      const speed = activeConfig.physics.clawSpeed;
       if (ilen > 0.01) {
         clawX = THREE.MathUtils.clamp(clawX + ix * speed * dt, PLAY_MIN_X, PLAY_MAX_X);
         clawZ = THREE.MathUtils.clamp(clawZ + iz * speed * dt, PLAY_MIN_Z, PLAY_MAX_Z);
@@ -1698,7 +1984,11 @@ export function createClawEngine(
       targetProngAngle = 0.24;
       setHubColor('#ffffff');
 
-      const aim = findBoxUnderClaw();
+      if (aimDirty || ilen > 0.01 || !cachedAimResult) {
+        cachedAimResult = findBoxUnderClaw();
+        aimDirty = false;
+      }
+      const aim = cachedAimResult;
       const series = aim.box ? aim.box.skin[0] : null;
       const aimKey = aim.betweenTwo ? 'between' : series ?? 'none';
       if (aimKey !== lastAimKey) {
@@ -1776,7 +2066,10 @@ export function createClawEngine(
           snagTimer = 0;
           gripQuality = THREE.MathUtils.clamp(1 - hit.centerDist / 0.44, 0, 1);
           // Extreme edge grabs may slip under torque during lift; centered grabs hold solidly
-          willSlip = gripQuality < 0.24 && Math.random() < 0.5;
+          willSlip =
+            activeConfig.physics.enableSlip &&
+            gripQuality < activeConfig.physics.slipThreshold &&
+            Math.random() < activeConfig.physics.slipChance;
           slipCableLen = THREE.MathUtils.lerp(CABLE_MIN + 0.35, cableLen - 0.25, Math.random());
 
           // Start from box's real offset so it lifts vertically clear BEFORE centering under the hub!
@@ -1996,7 +2289,11 @@ export function createClawEngine(
         const kp = 125 + gripQuality * 45;
         const kd = 15;
         const fx = THREE.MathUtils.clamp(errX * kp - b.velocity.x * kd, -24, 24);
-        const fy = THREE.MathUtils.clamp(errY * kp - b.velocity.y * kd + b.mass * 14.5, -18, 42);
+        const fy = THREE.MathUtils.clamp(
+          errY * kp - b.velocity.y * kd + b.mass * Math.abs(activeConfig.physics.gravity),
+          -18,
+          42
+        );
         const fz = THREE.MathUtils.clamp(errZ * kp - b.velocity.z * kd, -24, 24);
         b.applyForce(new CANNON.Vec3(fx, fy, fz));
 
@@ -2025,30 +2322,40 @@ export function createClawEngine(
       }
     }
 
-    // 7. Advance cannon-es 3D rigid-body physics world!
-    world.step(1 / 60, dt, 3);
+    // 7. Advance cannon-es 3D rigid-body physics world (true sleep-skip when idle & every active box is sleeping!)
+    const boxesAllAsleep = boxes.every(
+      (b) => b.state !== 'active' || b.body.sleepState === CANNON.Body.SLEEPING
+    );
+    const clawMoved = Math.abs(vx) > 0.001 || Math.abs(vz) > 0.001;
+    const isPhysicsIdle = phase === 'ready' && ilen < 0.01 && !heldBox && boxesAllAsleep;
 
-    // Sync visual Three.js blind box meshes from rigid bodies & check universal chute win sensor
-    for (const b of boxes) {
-      if (b.state === 'removed') continue;
-      b.mesh.position.set(b.body.position.x, b.body.position.y, b.body.position.z);
-      b.mesh.quaternion.set(b.body.quaternion.x, b.body.quaternion.y, b.body.quaternion.z, b.body.quaternion.w);
+    if (!isPhysicsIdle) {
+      world.step(1 / 60, dt, 3);
+      aimDirty = true;
 
-      // Universal Prize Chute Sensor: catches ANY box that drops or gets knocked into the open shaft!
-      if (
-        b.state === 'active' &&
-        b.body.position.y < FLOOR_Y - 0.14 &&
-        b.body.position.x < CHUTE_X + CHUTE_W / 2 + 0.08 &&
-        b.body.position.z > CHUTE_Z - CHUTE_D / 2 - 0.08
-      ) {
-        triggerChuteWin(b);
+      // Sync visual Three.js blind box meshes from rigid bodies & check universal chute win sensor
+      for (const b of boxes) {
+        if (b.state === 'removed') continue;
+        b.mesh.position.set(b.body.position.x, b.body.position.y, b.body.position.z);
+        b.mesh.quaternion.set(b.body.quaternion.x, b.body.quaternion.y, b.body.quaternion.z, b.body.quaternion.w);
+
+        // Universal Prize Chute Sensor: catches ANY box that drops or gets knocked into the open shaft!
+        if (
+          b.state === 'active' &&
+          b.body.position.y < FLOOR_Y - 0.14 &&
+          b.body.position.x < CHUTE_X + CHUTE_W / 2 + 0.08 &&
+          b.body.position.z > CHUTE_Z - CHUTE_D / 2 - 0.08
+        ) {
+          triggerChuteWin(b);
+        }
+
+        if (b.state === 'won' && b.body.position.y < 0.72) {
+          b.state = 'removed';
+          b.mesh.visible = false;
+          world.removeBody(b.body);
+        }
       }
-
-      if (b.state === 'won' && b.body.position.y < 0.72) {
-        b.state = 'removed';
-        b.mesh.visible = false;
-        world.removeBody(b.body);
-      }
+      syncBoxContactShadows();
     }
 
     // 8. Update 3D Joystick, DROP button & Pickup Chute flap animation
@@ -2063,8 +2370,12 @@ export function createClawEngine(
     pickupDoorAngle += pickupDoorVel * dt;
     pickupDoorPivot.rotation.x = THREE.MathUtils.clamp(pickupDoorAngle, -1.08, 0.15);
 
-    // 9. Update Drop Reticle & Volumetric Targeting Cone beneath the claw
-    const aimNow = findBoxUnderClaw();
+    // 9. Update Drop Reticle & Volumetric Targeting Cone beneath the claw (cached when idle!)
+    if (aimDirty || clawMoved || phase !== 'ready' || !cachedAimResult) {
+      cachedAimResult = findBoxUnderClaw();
+      aimDirty = false;
+    }
+    const aimNow = cachedAimResult;
     const showAim = phase === 'ready' || phase === 'dropping';
     reticleGroup.visible = showAim;
     beamCone.visible = showAim;
@@ -2137,6 +2448,44 @@ export function createClawEngine(
       caughtDisplayCount = caught;
       refreshLedCounter(boxes.filter((b) => b.state === 'active').length);
     },
+    applyConfig(nextConfig: AppConfig) {
+      if (destroyed) return;
+      activeConfig = nextConfig;
+      world.gravity.set(0, nextConfig.physics.gravity, 0);
+      for (const b of boxes) {
+        if (b.state === 'active') {
+          b.body.mass = nextConfig.physics.boxMass;
+          b.body.updateMassProperties();
+        }
+      }
+
+      // Hot-swap marquee, poster & side panel canvas textures from external JSON config
+      const nextMarquee = trackTex(createMarqueeTexture(maxAniso, nextConfig.cabinet, texScale));
+      const oldMarquee = marqueeMat.map;
+      marqueeMat.map = nextMarquee;
+      marqueeMat.emissiveMap = nextMarquee;
+      marqueeMat.needsUpdate = true;
+      oldMarquee?.dispose();
+
+      const nextSide = trackTex(
+        createCabinetSideTexture(maxAniso, nextConfig.cabinet, nextConfig.gacha.cardsPerBox, texScale)
+      );
+      const oldSide = sideDecalMat.map;
+      sideDecalMat.map = nextSide;
+      sideDecalMat.needsUpdate = true;
+      oldSide?.dispose();
+
+      const nextPoster = trackTex(
+        createFrontPosterTexture(cachedCharacterImgs, maxAniso, nextConfig.cabinet, texScale)
+      );
+      const oldPoster = posterMat.map;
+      posterMat.map = nextPoster;
+      posterMat.needsUpdate = true;
+      oldPoster?.dispose();
+
+      // Ensure any newly configured blind box skins are built and ready
+      buildSkinMaterials();
+    },
     setPaused(nextPaused: boolean) {
       if (paused === nextPaused) return;
       paused = nextPaused;
@@ -2155,6 +2504,8 @@ export function createClawEngine(
     getSnapshot,
     destroy() {
       destroyed = true;
+      cancelIdlePreheat?.();
+      cancelIdlePreheat = null;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('keydown', onKeyDown);

@@ -1,15 +1,17 @@
 import { useEffect, useRef } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import type { PackSkin } from '../data/art';
+import type { GachaCardSpec } from '../data/config';
 import { createHoloEngine, type HoloController } from '../engine/holoEngine';
 
 interface UnboxOverlayProps {
   skin: PackSkin;
+  cards: GachaCardSpec[];
   muted: boolean;
   onReturnToClaw: () => void;
 }
 
-export function UnboxOverlay({ skin, muted, onReturnToClaw }: UnboxOverlayProps) {
+export function UnboxOverlay({ skin, cards, muted, onReturnToClaw }: UnboxOverlayProps) {
   const engineRef = useRef<HoloController | null>(null);
   const sceneRef = useRef<HTMLDivElement>(null);
   const packRef = useRef<HTMLDivElement>(null);
@@ -55,7 +57,7 @@ export function UnboxOverlay({ skin, muted, onReturnToClaw }: UnboxOverlayProps)
         live: liveRef.current,
       },
       muted,
-      { initialSkin: skin }
+      { initialSkin: skin, cards }
     );
 
     engineRef.current = controller;
@@ -65,11 +67,14 @@ export function UnboxOverlay({ skin, muted, onReturnToClaw }: UnboxOverlayProps)
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [skin]);
+  }, [skin, cards]);
 
   useEffect(() => {
     engineRef.current?.setMuted(muted);
   }, [muted]);
+
+  const cardCount = cards.length;
+  const newCount = cards.filter((c) => c.isNew).length;
 
   return (
     <div className="unbox-layer" role="dialog" aria-label={`Unbox ${skin[0]} blind box`}>
@@ -84,7 +89,7 @@ export function UnboxOverlay({ skin, muted, onReturnToClaw }: UnboxOverlayProps)
           <span>Back to Claw Machine</span>
         </button>
         <span className="unbox-caption">
-          Caught {skin[0]} blind box · Drag pull tab or click to open
+          Caught {skin[0]} blind box · {cardCount} cards{newCount > 0 ? ` (${newCount} NEW)` : ''} · Drag pull tab or click
         </span>
       </div>
 
@@ -118,7 +123,7 @@ export function UnboxOverlay({ skin, muted, onReturnToClaw }: UnboxOverlayProps)
             </div>
             <div className="side right" aria-hidden="true">
               <i className="side-stripe" />
-              <span className="side-txt">BLIND BOX · 5 CARDS</span>
+              <span className="side-txt">BLIND BOX · {cardCount} CARDS</span>
               <span className="side-dots">
                 <i />
                 <i />
@@ -142,13 +147,13 @@ export function UnboxOverlay({ skin, muted, onReturnToClaw }: UnboxOverlayProps)
               <div className="box-frame" />
               <div className="orb" />
               <span className="foot l">Blind box</span>
-              <span className="foot r">5 cards</span>
+              <span className="foot r">{cardCount} cards</span>
             </div>
 
             <div className="skin back" aria-hidden="true">
               <b className="mark sm">holo</b>
               <p className="blurb">
-                5 collectible cards
+                {cardCount} collectible cards
                 <br />
                 Secret ultra rare inside
               </p>
@@ -167,7 +172,7 @@ export function UnboxOverlay({ skin, muted, onReturnToClaw }: UnboxOverlayProps)
               id="hit"
               ref={hitRef}
               type="button"
-              aria-label={`${skin[0]} blind box, 5 collectible cards inside. Drag across the pull tab to open, or press to unbox.`}
+              aria-label={`${skin[0]} blind box, ${cardCount} collectible cards inside. Drag across the pull tab to open, or press to unbox.`}
             />
           </div>
         </div>
