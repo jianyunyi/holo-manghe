@@ -828,3 +828,20 @@ export function createBoxContactShadowTexture(texScale = 1): THREE.CanvasTexture
   tex.needsUpdate = true;
   return tex;
 }
+
+/** Smooth radial gaussian glow sprite texture for additive light halos (works on all GPU tiers) */
+export function createRadialGlowTexture(texScale = 1): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(128, 128, texScale);
+  const g = ctx.createRadialGradient(64, 64, 2, 64, 64, 62);
+  g.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+  g.addColorStop(0.24, 'rgba(255, 255, 255, 0.52)');
+  g.addColorStop(0.58, 'rgba(255, 255, 255, 0.14)');
+  g.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+

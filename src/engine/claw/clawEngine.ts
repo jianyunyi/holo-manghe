@@ -3,6 +3,10 @@ import * as CANNON from 'cannon-es';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
   RAINBOW_BANDS,
   preheatStage2ArtNow,
@@ -10,6 +14,7 @@ import {
   type PackSkin,
 } from '../../data/art';
 import { DEFAULT_CONFIG, type AppConfig } from '../../data/config';
+import type { ClawAttemptDecision, ClawAttemptRequest } from '../../services/gameApi';
 import { AudioEngine } from '../audio';
 import {
   createBackWallTexture,
@@ -23,6 +28,7 @@ import {
   createGlassDecalTexture,
   createMarqueeTexture,
   createPlayfieldDeckTexture,
+  createRadialGlowTexture,
   createStudioFloorTexture,
   drawLedCounterCanvas,
   loadPosterCharacterAssets,
@@ -38,7 +44,8 @@ export type ClawPhase =
   | 'lifting'
   | 'returning'
   | 'releasing'
-  | 'celebrating';
+  | 'dispensing'
+  | 'pickup';
 
 export interface ClawStateSnapshot {
   phase: ClawPhase;
@@ -46,11 +53,19 @@ export interface ClawStateSnapshot {
   totalBoxes: number;
   targetSeries: string | null;
   statusMessage: string;
+  gripPower: number;
+  missedStreak: number;
+  pityMax: number;
+  superGripReady: boolean;
+  pickupSeries: string | null;
 }
 
 export interface ClawController {
   setMoveInput: (dx: number, dz: number) => void;
   dropClaw: () => void;
+  claimPickupBox: () => void;
+  activateSuperGrip: () => boolean;
+  syncServerPity: (missedStreak: number, superGripReady: boolean) => void;
   setCameraPreset: (preset: CameraPreset) => void;
   restock: () => void;
   setMuted: (muted: boolean) => void;
@@ -147,6 +162,8 @@ const _currQuat = new THREE.Quaternion();
 const _diffQuat = new THREE.Quaternion();
 const _axis = new THREE.Vector3();
 const _euler = new THREE.Euler();
+const _raycaster = new THREE.Raycaster();
+const _pointerNdc = new THREE.Vector2();
 
 type QualityTier = 'high' | 'medium' | 'low';
 
@@ -288,7 +305,8 @@ export function createClawEngine(
   initialCaught: number,
   callbacks: {
     onStateChange: (snap: ClawStateSnapshot) => void;
-    onBoxCaught: (skin: PackSkin) => void;
+    onBoxCaught: (skin: PackSkin, winToken: string | null) => void;
+    onRequestAttempt?: (req: ClawAttemptRequest) => Promise<ClawAttemptDecision | null>;
   },
   initialConfig: AppConfig = DEFAULT_CONFIG
 ): ClawController {
@@ -340,6 +358,24 @@ export function createClawEngine(
 
   const camera = new THREE.PerspectiveCamera(38, initAspect, 0.1, 70);
   camera.position.set(...initCam.pos);
+
+  // Desktop high-tier lightweight half-res UnrealBloomPass (skipped on software WebGL, medium, and mobile)
+  let composer: EffectComposer | null = null;
+  let bloomPass: UnrealBloomPass | null = null;
+  if (quality.tier === 'high' && !isSoftwareGl) {
+    composer = new EffectComposer(renderer);
+    composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap));
+    composer.setSize(initW, initH);
+    composer.addPass(new RenderPass(scene, camera));
+    bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(1, initW >> 1), Math.max(1, initH >> 1)),
+      0.24,
+      0.36,
+      0.92
+    );
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+  }
 
   const controls = new OrbitControls(camera, canvas);
   controls.enablePan = false;
@@ -406,6 +442,23 @@ export function createClawEngine(
   };
 
   const maxAniso = Math.min(quality.anisotropyCap, renderer.capabilities.getMaxAnisotropy());
+  const glowTex = trackTex(createRadialGlowTexture(texScale));
+  const createGlowSprite = (colorHex: string, scaleX: number, scaleY: number, opacity: number) => {
+    const mat = trackMat(
+      new THREE.SpriteMaterial({
+        map: glowTex,
+        color: colorHex,
+        transparent: true,
+        opacity,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(scaleX, scaleY, 1);
+    sprite.renderOrder = 8;
+    return sprite;
+  };
 
   // ---------- Boutique Gallery Studio Floor & Plinth ----------
   const studioFloorTex = trackTex(createStudioFloorTexture(maxAniso, texScale));
@@ -631,18 +684,55 @@ export function createClawEngine(
   posterMesh.position.set(0.18, 0.82, 1.265);
   cabinet.add(posterMesh);
 
-  // 4. Recessed Illuminated Prize Pickup Bay (front-left) with chrome handle flap
-  const pickupFrame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.96, 0.88, 0.12)), matChampagne);
-  pickupFrame.position.set(CHUTE_X, 0.82, 1.22);
-  cabinet.add(pickupFrame);
+  // 4. True Hollow Illuminated Prize Pickup Bay (front-left) with Inclined Slide Ramp & Swinging Flap
+  // Open 4-sided chamfered surround frame (leaves center y=0.46..1.18 completely open for box slide-out!)
+  const pickupFrameTop = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.98, 0.1, 0.14)), matChampagne);
+  pickupFrameTop.position.set(CHUTE_X, 1.23, 1.23);
+  cabinet.add(pickupFrameTop);
 
-  const pickupInterior = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.82, 0.74, 0.2)), matCabinetSlate);
-  pickupInterior.position.set(CHUTE_X, 0.82, 1.18);
-  cabinet.add(pickupInterior);
+  const pickupFrameLeft = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.1, 0.84, 0.14)), matChampagne);
+  pickupFrameLeft.position.set(CHUTE_X - 0.44, 0.82, 1.23);
+  cabinet.add(pickupFrameLeft);
 
+  const pickupFrameRight = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.1, 0.84, 0.14)), matChampagne);
+  pickupFrameRight.position.set(CHUTE_X + 0.44, 0.82, 1.23);
+  cabinet.add(pickupFrameRight);
+
+  // Tactile protruding pickup tray sill & front catch lip where the slid-out blind box comes to rest
+  const pickupTrayFloor = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.96, 0.08, 0.48)), matChampagne);
+  pickupTrayFloor.position.set(CHUTE_X, 0.44, 1.32);
+  cabinet.add(pickupTrayFloor);
+
+  const pickupTrayLip = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.94, 0.09, 0.05)), matCoralGlow);
+  pickupTrayLip.position.set(CHUTE_X, 0.495, 1.54);
+  cabinet.add(pickupTrayLip);
+
+  // Warm interior ceiling LED strip + point light + radial glow sprite illuminating the pickup mouth
   const pickupGlowBar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.74, 0.035, 0.04)), matLedStrip);
   pickupGlowBar.position.set(CHUTE_X, 1.16, 1.24);
   cabinet.add(pickupGlowBar);
+
+  const pickupBayLight = new THREE.PointLight('#ffe4b5', 0.45, 3.0, 1.8);
+  pickupBayLight.position.set(CHUTE_X, 1.04, 1.18);
+  cabinet.add(pickupBayLight);
+
+  const pickupGlowSprite = createGlowSprite('#ffe09e', 1.15, 0.92, 0.2);
+  pickupGlowSprite.position.set(CHUTE_X, 0.86, 1.26);
+  cabinet.add(pickupGlowSprite);
+
+  // Inclined brushed-metal slide ramp guiding dropped boxes from the chute shaft right through the pickup door!
+  const chuteRampMesh = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.78, 0.05, 1.12)), matChampagne);
+  chuteRampMesh.position.set(CHUTE_X, 0.9, 0.72);
+  chuteRampMesh.rotation.x = 0.68;
+  cabinet.add(chuteRampMesh);
+
+  // Invisible raycast proxy over the illuminated pickup bay so clicking the bay or won box opens Stage 2!
+  const pickupHitProxy = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.98, 0.86, 0.56)),
+    trackMat(new THREE.MeshBasicMaterial({ visible: false }))
+  );
+  pickupHitProxy.position.set(CHUTE_X, 0.84, 1.32);
+  cabinet.add(pickupHitProxy);
 
   const pickupDoorPivot = new THREE.Group();
   pickupDoorPivot.position.set(CHUTE_X, 1.13, 1.27);
@@ -655,11 +745,13 @@ export function createClawEngine(
         roughness: 0.1,
         metalness: 0.04,
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.36,
+        depthWrite: false,
       })
     )
   );
   pickupDoor.position.set(0, -0.325, 0);
+  pickupDoor.renderOrder = 7;
   pickupDoorPivot.add(pickupDoor);
 
   // Brushed chrome horizontal push bar on pickup flap
@@ -803,6 +895,10 @@ export function createClawEngine(
   dropBtnMesh.position.set(0.56, 1.845, 1.56);
   cabinet.add(dropBtnMesh);
 
+  const dropBtnGlowSprite = createGlowSprite('#ff6a3d', 0.56, 0.44, 0.28);
+  dropBtnGlowSprite.position.set(0.56, 1.9, 1.56);
+  cabinet.add(dropBtnGlowSprite);
+
   const miniBtnBezel = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.08, 0.095, 0.04, 18)), matChrome);
   miniBtnBezel.position.set(1.02, 1.78, 1.56);
   cabinet.add(miniBtnBezel);
@@ -827,33 +923,28 @@ export function createClawEngine(
   deckBackLeft.receiveShadow = shadowsEnabled;
   cabinet.add(deckBackLeft);
 
-  // Dark chute interior shaft walls cleanly inset inside the open shaft (zero coplanar Z-fighting)
+  // Dark chute interior shaft walls cleanly inset inside the open shaft (open at bottom front for slide-out!)
   const matShaftDark = trackMat(
     new THREE.MeshStandardMaterial({ color: '#111420', roughness: 0.88, metalness: 0.04, side: THREE.FrontSide })
   );
-  const shaftWallBack = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(CHUTE_W, 1.2)), matShaftDark);
-  shaftWallBack.position.set(CHUTE_X, FLOOR_Y - 0.62, CHUTE_Z - CHUTE_D / 2 + 0.015);
+  const shaftWallBack = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(CHUTE_W, 1.42)), matShaftDark);
+  shaftWallBack.position.set(CHUTE_X, FLOOR_Y - 0.72, CHUTE_Z - CHUTE_D / 2 + 0.015);
   cabinet.add(shaftWallBack);
 
-  const shaftWallRight = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(CHUTE_D, 1.2)), matShaftDark);
+  const shaftWallRight = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.96, 1.42)), matShaftDark);
   shaftWallRight.rotation.y = -Math.PI / 2;
-  shaftWallRight.position.set(CHUTE_X + CHUTE_W / 2 - 0.015, FLOOR_Y - 0.62, CHUTE_Z);
+  shaftWallRight.position.set(CHUTE_X + CHUTE_W / 2 - 0.015, FLOOR_Y - 0.72, CHUTE_Z + 0.09);
   cabinet.add(shaftWallRight);
 
-  const shaftWallLeft = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(CHUTE_D, 1.2)), matShaftDark);
+  const shaftWallLeft = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.96, 1.42)), matShaftDark);
   shaftWallLeft.rotation.y = Math.PI / 2;
-  shaftWallLeft.position.set(CHUTE_X - CHUTE_W / 2 + 0.015, FLOOR_Y - 0.62, CHUTE_Z);
+  shaftWallLeft.position.set(CHUTE_X - CHUTE_W / 2 + 0.015, FLOOR_Y - 0.72, CHUTE_Z + 0.09);
   cabinet.add(shaftWallLeft);
 
   const shaftWallFront = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(CHUTE_W, 0.62)), matShaftDark);
   shaftWallFront.rotation.y = Math.PI;
   shaftWallFront.position.set(CHUTE_X, FLOOR_Y - 0.33, CHUTE_Z + CHUTE_D / 2 - 0.015);
   cabinet.add(shaftWallFront);
-
-  const shaftBottom = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(CHUTE_W, CHUTE_D)), matShaftDark);
-  shaftBottom.rotation.x = -Math.PI / 2;
-  shaftBottom.position.set(CHUTE_X, FLOOR_Y - 1.16, CHUTE_Z);
-  cabinet.add(shaftBottom);
 
   // Flush chamfered coral-glow frame outlining the open drop hole in the playfield (batches with matCoralGlow!)
   const holeRimBack = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(CHUTE_W + 0.06, 0.025, 0.035)), matCoralGlow);
@@ -920,10 +1011,14 @@ export function createClawEngine(
     p.castShadow = shadowsEnabled;
     cabinet.add(p);
 
-    // Warm interior showroom LED light tube tucked along inner corner of every column
+    // Warm interior showroom LED light tube tucked along inner corner of every column + soft glow halo
     const led = new THREE.Mesh(cornerLedGeo, matLedStrip);
     led.position.set(px - Math.sign(px) * 0.1, 3.55, pz - Math.sign(pz) * 0.1);
     cabinet.add(led);
+
+    const tubeGlow = createGlowSprite('#fff0d2', 0.56, 3.0, 0.14);
+    tubeGlow.position.set(px - Math.sign(px) * 0.13, 3.55, pz - Math.sign(pz) * 0.13);
+    cabinet.add(tubeGlow);
 
     // Metallic glass retention clamps top & bottom of front pillars
     if (pz > 0) {
@@ -1012,6 +1107,10 @@ export function createClawEngine(
   const starPivot = new THREE.Group();
   starPivot.position.y = 0.42;
   crestGroup.add(starPivot);
+
+  const starGlowSprite = createGlowSprite('#ffe38f', 1.25, 1.25, 0.24);
+  starGlowSprite.position.set(0, 0.42, -0.06);
+  crestGroup.add(starGlowSprite);
 
   const starMat = trackMat(
     new THREE.MeshPhysicalMaterial({
@@ -1120,6 +1219,7 @@ export function createClawEngine(
         !(child instanceof THREE.Mesh) ||
         child instanceof THREE.InstancedMesh ||
         child === dropBtnMesh ||
+        child === pickupHitProxy ||
         Array.isArray(child.material) ||
         !batchableMats.has(child.material)
       ) {
@@ -1254,6 +1354,10 @@ export function createClawEngine(
   const beamCone = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.32, 1, 20, 1, true)), beamMat);
   beamCone.position.y = -0.7;
   clawAssembly.add(beamCone);
+
+  const clawGlowSprite = createGlowSprite('#fff4d4', 0.64, 0.64, 0.3);
+  clawGlowSprite.position.set(0, -0.16, 0);
+  clawAssembly.add(clawGlowSprite);
 
   const prongPivots: THREE.Group[] = [];
   const prongTipMarkers: THREE.Object3D[] = [];
@@ -1394,9 +1498,33 @@ export function createClawEngine(
   addStaticBox(0.08, 1.9, 1.24, -1.52, FLOOR_Y + 1.8, 0, matPhysAcrylic); // Left glass
   addStaticBox(0.08, 1.9, 1.24, 1.52, FLOOR_Y + 1.8, 0, matPhysAcrylic); // Right glass
 
-  // 2 physical acrylic Prize Chute divider walls (boxes can be lifted OR physically tipped over these!)
+  // 2 physical acrylic Prize Chute divider walls (boxes can be lifted OR physically pushed/tipped over these!)
   addStaticBox(0.025, 0.22, CHUTE_D / 2 + 0.04, CHUTE_X + CHUTE_W / 2 + 0.02, FLOOR_Y + 0.22, CHUTE_Z, matPhysAcrylic);
   addStaticBox(CHUTE_W / 2 + 0.04, 0.22, 0.025, CHUTE_X, FLOOR_Y + 0.22, CHUTE_Z - CHUTE_D / 2 - 0.02, matPhysAcrylic);
+
+  // Lower Dispenser Chamber Physics: slick inclined slide ramp + flat pickup tray + catch lip & side rails!
+  const matPhysRamp = new CANNON.Material('ramp');
+  world.addContactMaterial(
+    new CANNON.ContactMaterial(matPhysBox, matPhysRamp, {
+      friction: 0.08,
+      restitution: 0.12,
+    })
+  );
+  const rampBody = new CANNON.Body({
+    type: CANNON.Body.STATIC,
+    material: matPhysRamp,
+    shape: new CANNON.Box(new CANNON.Vec3(0.41, 0.04, 0.58)),
+    position: new CANNON.Vec3(CHUTE_X, 0.9, 0.72),
+  });
+  rampBody.quaternion.setFromEuler(0.68, 0, 0);
+  world.addBody(rampBody);
+
+  // Lower chute containment side/back walls + flat pickup bay tray floor & front catch lip
+  addStaticBox(0.04, 0.72, 0.66, CHUTE_X - 0.43, 1.12, 0.88, matPhysRamp);
+  addStaticBox(0.04, 0.72, 0.66, CHUTE_X + 0.43, 1.12, 0.88, matPhysRamp);
+  addStaticBox(0.44, 0.72, 0.04, CHUTE_X, 1.12, CHUTE_Z - CHUTE_D / 2 - 0.02, matPhysRamp);
+  addStaticBox(0.44, 0.05, 0.34, CHUTE_X, 0.45, 1.28, matPhysFloor);
+  addStaticBox(0.44, 0.16, 0.04, CHUTE_X, 0.58, 1.56, matPhysAcrylic);
 
   // ---------- 3D Collectible Blind Box Pile (Real Rigid Bodies!) ----------
   const boxGeo = trackGeo(new THREE.BoxGeometry(BOX_W, BOX_H, BOX_D));
@@ -1485,8 +1613,10 @@ export function createClawEngine(
   let pickupDoorAngle = 0;
   let pickupDoorVel = 0;
 
-  // Physically held box state (bounded spring-damper grip force + real slip/snag dynamics)
+  // Physically held box state (bounded spring-damper grip force + real slip/snag + pity & dispenser slide-out!)
   let heldBox: BlindBoxActor | null = null;
+  let wonBox: BlindBoxActor | null = null;
+  let dispenseConfettiFired = false;
   let heldStartOffset = new THREE.Vector3();
   let heldOffset = new THREE.Vector3();
   let heldRotTarget = new THREE.Euler();
@@ -1495,8 +1625,13 @@ export function createClawEngine(
   let gripQuality = 0;
   let willSlip = false;
   let slipCableLen = 0;
+  let dropHadSwing = false;
+  let missedStreak = 0;
+  let superGripBoost = false;
   let pendingWinSkin: PackSkin | null = null;
-  let winDelayTimer = 0;
+  let pendingWinToken: string | null = null;
+  let attemptSeq = 0;
+  let dispenseTimer = 0;
   let lastImpactSfxAt = 0;
 
   const keys = new Set<string>();
@@ -1511,6 +1646,11 @@ export function createClawEngine(
   let lastStatusText = 'Ready — align the claw and drop';
   let lastTargetSeries: string | null = null;
   let lastAimKey = '';
+
+  const getPityMax = () => Math.max(1, activeConfig.physics.pityMaxPowerAfter || 3);
+  const isSuperGripActive = () => superGripBoost || missedStreak >= getPityMax();
+  const getGripPowerPct = () =>
+    isSuperGripActive() ? 100 : Math.min(99, Math.round((missedStreak / getPityMax()) * 100));
 
   function buildSkinMaterials() {
     for (const skin of activeConfig.skins) {
@@ -1555,6 +1695,11 @@ export function createClawEngine(
       totalBoxes: boxes.length,
       targetSeries: lastTargetSeries,
       statusMessage,
+      gripPower: getGripPowerPct(),
+      missedStreak,
+      pityMax: getPityMax(),
+      superGripReady: isSuperGripActive(),
+      pickupSeries: pendingWinSkin ? pendingWinSkin[0] : null,
     };
   }
 
@@ -1713,6 +1858,7 @@ export function createClawEngine(
   function setHubColor(hex: string) {
     matHubLed.color.set(hex);
     matHubLed.emissive.set(hex);
+    (clawGlowSprite.material as THREE.SpriteMaterial).color.set(hex);
   }
 
   interface BoxFootprint {
@@ -1791,10 +1937,23 @@ export function createClawEngine(
 
   function dropClaw() {
     audio.wake();
+    if (phase === 'pickup') {
+      claimPickupBox();
+      return;
+    }
     if (phase !== 'ready' || paused || pendingWinSkin) return;
     btnPress = 1;
     audio.tick();
     pulseHaptic(12);
+
+    // Detect arcade claw-swing drop (甩爪): flicking before drop imparts swing reach & momentum!
+    const swingMag = Math.hypot(swayX, swayZ);
+    dropHadSwing = swingMag > 0.085;
+    if (dropHadSwing) {
+      // Carry live swing momentum downward into the drop
+      swayVZ += swayZ * 2.2;
+      swayVX += swayX * 2.2;
+    }
 
     const { box, betweenTwo, surfaceY } = findBoxUnderClaw();
     // Always stop cleanly at the highest box shoulder inside the claw's descent cylinder (never plunge through two boxes!)
@@ -1808,8 +1967,83 @@ export function createClawEngine(
     heldBox = null;
     snagTimer = 0;
     willSlip = false;
-    setHubColor('#ffb020');
-    emitSnapshot('Lowering claw...');
+    setHubColor(isSuperGripActive() ? '#ffd34d' : '#ffb020');
+    emitSnapshot(
+      isSuperGripActive()
+        ? 'MAX GRIP lowering — 100% hold active!'
+        : dropHadSwing
+          ? 'Swing drop! Sweeping with claw momentum...'
+          : 'Lowering claw...'
+    );
+  }
+
+  function focusDispenserCamera() {
+    const aspect = camera.aspect;
+    const zoomScale = aspect < 1.05 ? THREE.MathUtils.clamp(1.06 / Math.max(0.45, aspect), 1, 1.65) : 1;
+    _camTargetPos.set(
+      CHUTE_X + 0.52,
+      1.68 + (zoomScale - 1) * 0.25,
+      4.95 * zoomScale
+    );
+    _camTargetLook.set(CHUTE_X + 0.04, 0.84 - (zoomScale - 1) * 0.14, 1.18);
+    cameraTransitioning = true;
+  }
+
+  function claimPickupBox() {
+    if (!pendingWinSkin) return;
+    if (phase !== 'pickup' && phase !== 'dispensing') return;
+    audio.wake();
+    audio.tick();
+    pulseHaptic(18);
+
+    const caught = pendingWinSkin;
+    const token = pendingWinToken;
+    pendingWinSkin = null;
+    pendingWinToken = null;
+
+    if (wonBox) {
+      wonBox.state = 'removed';
+      wonBox.mesh.visible = false;
+      world.removeBody(wonBox.body);
+      wonBox = null;
+    }
+
+    canvas.style.cursor = '';
+    phase = 'ready';
+    targetProngAngle = 0.24;
+    setHubColor(isSuperGripActive() ? '#ffd34d' : '#ffffff');
+
+    // Smoothly return camera to the player's chosen preset
+    const p = getResponsivePreset(currentPreset, camera.aspect);
+    _camTargetPos.set(...p.pos);
+    _camTargetLook.set(...p.target);
+    cameraTransitioning = true;
+
+    const remaining = boxes.filter((b) => b.state === 'active').length;
+    if (remaining === 0) {
+      populateBoxes(false);
+    } else {
+      emitSnapshot('Ready — align the claw and drop');
+    }
+    callbacks.onBoxCaught(caught, token);
+  }
+
+  function activateSuperGrip(): boolean {
+    if (isSuperGripActive()) return false;
+    superGripBoost = true;
+    audio.tick();
+    setHubColor('#ffd34d');
+    emitSnapshot('MAX GRIP charged! Next grab has 100% hold');
+    return true;
+  }
+
+  function syncServerPity(serverMissed: number, serverSuperReady: boolean) {
+    missedStreak = Math.max(0, Math.min(getPityMax(), Math.round(serverMissed)));
+    superGripBoost = serverSuperReady && missedStreak < getPityMax();
+    if (phase === 'ready') {
+      setHubColor(isSuperGripActive() ? '#ffd34d' : '#ffffff');
+    }
+    emitSnapshot();
   }
 
   function setCameraPreset(preset: CameraPreset) {
@@ -1828,6 +2062,49 @@ export function createClawEngine(
     populateBoxes(true);
   }
 
+  // Click / Tap raycast on the glowing lower dispenser bay to claim & unbox the slid-out prize!
+  let pointerDownPos = { x: 0, y: 0 };
+  const raycastPickupBay = (clientX: number, clientY: number): boolean => {
+    if (phase !== 'pickup' && phase !== 'dispensing') return false;
+    const rect = canvas.getBoundingClientRect();
+    _pointerNdc.set(
+      ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+      -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+    );
+    _raycaster.setFromCamera(_pointerNdc, camera);
+    const targets: THREE.Object3D[] = [pickupHitProxy, pickupDoor];
+    if (wonBox) targets.push(wonBox.mesh);
+    return _raycaster.intersectObjects(targets, false).length > 0;
+  };
+
+  const onCanvasPointerDown = (e: PointerEvent) => {
+    pointerDownPos = { x: e.clientX, y: e.clientY };
+  };
+
+  const onCanvasPointerUp = (e: PointerEvent) => {
+    if (phase !== 'pickup' && phase !== 'dispensing') return;
+    if (Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y) > 12) return;
+    if (raycastPickupBay(e.clientX, e.clientY)) {
+      claimPickupBox();
+    }
+  };
+
+  let lastHoverCheckAt = 0;
+  const onCanvasPointerMove = (e: PointerEvent) => {
+    if (phase !== 'pickup') {
+      if (canvas.style.cursor) canvas.style.cursor = '';
+      return;
+    }
+    const now = performance.now();
+    if (now - lastHoverCheckAt < 60) return;
+    lastHoverCheckAt = now;
+    canvas.style.cursor = raycastPickupBay(e.clientX, e.clientY) ? 'pointer' : '';
+  };
+
+  canvas.addEventListener('pointerdown', onCanvasPointerDown);
+  canvas.addEventListener('pointerup', onCanvasPointerUp);
+  canvas.addEventListener('pointermove', onCanvasPointerMove);
+
   // Keyboard bindings
   const onKeyDown = (e: KeyboardEvent) => {
     if (paused) return;
@@ -1839,7 +2116,8 @@ export function createClawEngine(
     } else if (code === 'Space' || code === 'Enter') {
       if (document.activeElement?.tagName !== 'BUTTON') {
         e.preventDefault();
-        dropClaw();
+        if (phase === 'pickup') claimPickupBox();
+        else dropClaw();
       }
     } else if (code === 'KeyR') {
       restock();
@@ -1870,10 +2148,18 @@ export function createClawEngine(
     const prevPortrait = camera.aspect < 1.05;
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    const dpr = Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap);
     renderer.setSize(w, h);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, quality.pixelRatioCap));
+    renderer.setPixelRatio(dpr);
+    if (composer && bloomPass) {
+      composer.setPixelRatio(dpr);
+      composer.setSize(w, h);
+      bloomPass.resolution.set(Math.max(1, w >> 1), Math.max(1, h >> 1));
+    }
     const nowPortrait = camera.aspect < 1.05;
-    if (prevPortrait !== nowPortrait || nowPortrait) {
+    if (phase === 'dispensing' || phase === 'pickup') {
+      focusDispenserCamera();
+    } else if (prevPortrait !== nowPortrait || nowPortrait) {
       const p = getResponsivePreset(currentPreset, camera.aspect);
       _camTargetPos.set(...p.pos);
       _camTargetLook.set(...p.target);
@@ -1918,17 +2204,80 @@ export function createClawEngine(
     if (box.state !== 'active' || pendingWinSkin) return;
     box.state = 'won';
     if (heldBox === box) heldBox = null;
+    wonBox = box;
     pendingWinSkin = box.skin;
-    winDelayTimer = 0;
-    phase = 'celebrating';
+    dispenseTimer = 0;
+    dispenseConfettiFired = false;
+    missedStreak = 0;
+    superGripBoost = false;
+    phase = 'dispensing';
     audio.chuteWin();
     pulseHaptic([16, 40, 26]);
-    // Immediately warm any remaining Stage 2 character layers during the 0.85s chute celebration!
+    // Immediately warm any remaining Stage 2 character layers while the box tumbles out the slide chute!
     preheatStage2ArtNow();
-    pickupDoorVel = -8.2;
-    spawnBayConfetti(CHUTE_X, FLOOR_Y + 0.55, CHUTE_Z);
+
+    // Guide the falling box cleanly onto the inclined ramp so it tumbles forward out the translucent pickup flap
+    box.body.wakeUp();
+    box.body.position.x = THREE.MathUtils.clamp(box.body.position.x, CHUTE_X - 0.14, CHUTE_X + 0.14);
+    box.body.velocity.set(
+      (CHUTE_X - box.body.position.x) * 1.4,
+      Math.min(-1.2, box.body.velocity.y),
+      Math.max(0.65, box.body.velocity.z)
+    );
+    box.body.angularVelocity.set(2.4, (Math.random() - 0.5) * 1.6, (Math.random() - 0.5) * 1.2);
+
+    focusDispenserCamera();
     caughtDisplayCount += 1;
-    emitSnapshot(`Caught ${box.skin[0]} blind box! Opening...`);
+    emitSnapshot(`Caught ${box.skin[0]}! Sliding into pickup bay...`);
+
+    // If a box was knocked into the chute via edge-push without a grab ticket, mint an authoritative ticket now
+    if (!pendingWinToken && callbacks.onRequestAttempt) {
+      const seq = ++attemptSeq;
+      callbacks
+        .onRequestAttempt({
+          gripQuality: 1,
+          skinName: box.skin[0],
+          hadContact: true,
+          edgePushed: true,
+        })
+        .then((decision) => {
+          if (destroyed || seq !== attemptSeq || !decision) return;
+          if (decision.winToken) {
+            pendingWinToken = decision.winToken;
+          }
+          missedStreak = decision.missedStreak;
+          superGripBoost = decision.superGripReady && missedStreak < getPityMax();
+        })
+        .catch(() => {});
+    }
+  }
+
+  function registerMissedAttempt(message: string, reportToServer = false) {
+    if (!superGripBoost) {
+      missedStreak = Math.min(getPityMax(), missedStreak + 1);
+    }
+    if (isSuperGripActive()) {
+      setHubColor('#ffd34d');
+      emitSnapshot('MAX GRIP charged! Next grab has 100% hold');
+    } else {
+      emitSnapshot(message);
+    }
+    if (reportToServer && callbacks.onRequestAttempt) {
+      const seq = ++attemptSeq;
+      callbacks
+        .onRequestAttempt({
+          gripQuality: 0,
+          skinName: activeConfig.skins[0]?.[0] ?? 'Cobalt',
+          hadContact: false,
+        })
+        .then((decision) => {
+          if (destroyed || seq !== attemptSeq || !decision) return;
+          missedStreak = decision.missedStreak;
+          superGripBoost = decision.superGripReady && missedStreak < getPityMax();
+          emitSnapshot();
+        })
+        .catch(() => {});
+    }
   }
 
   function stepSimulation(dt: number) {
@@ -1953,7 +2302,13 @@ export function createClawEngine(
     const chase = animClock * 4.5;
     for (let i = 0; i < BULB_COUNT; i++) {
       const wave = 0.5 + 0.5 * Math.sin(chase - i * 0.65);
-      _bulbColor.setRGB(0.65 + wave * 0.35, 0.58 + wave * 0.38, 0.38 + wave * 0.42);
+      // Slight >1.0 HDR peak on high-tier bloom devices so chasing marquee bulbs emit soft boutique halos
+      const peakBoost = composer ? 0.42 : 0;
+      _bulbColor.setRGB(
+        0.65 + wave * (0.35 + peakBoost),
+        0.58 + wave * (0.38 + peakBoost * 0.85),
+        0.38 + wave * (0.42 + peakBoost * 0.55)
+      );
       bulbInst.setColorAt(i, _bulbColor);
     }
     if (bulbInst.instanceColor) bulbInst.instanceColor.needsUpdate = true;
@@ -1982,7 +2337,7 @@ export function createClawEngine(
         motorActive = 0.65;
       }
       targetProngAngle = 0.24;
-      setHubColor('#ffffff');
+      setHubColor(isSuperGripActive() ? '#ffd34d' : '#ffffff');
 
       if (aimDirty || ilen > 0.01 || !cachedAimResult) {
         cachedAimResult = findBoxUnderClaw();
@@ -1995,11 +2350,19 @@ export function createClawEngine(
         lastAimKey = aimKey;
         lastTargetSeries = series;
         if (aim.betweenTwo) {
-          emitSnapshot('Between two boxes — center reticle on one');
+          emitSnapshot('Between two boxes — drop to wedge or push');
         } else if (series) {
-          emitSnapshot(`Aligned over ${series} blind box`);
+          emitSnapshot(
+            isSuperGripActive()
+              ? `MAX GRIP ready over ${series} blind box`
+              : `Aligned over ${series} blind box`
+          );
         } else {
-          emitSnapshot('Ready — align the claw and drop');
+          emitSnapshot(
+            isSuperGripActive()
+              ? 'MAX GRIP ready — 100% hold on next grab!'
+              : 'Ready — align the claw and drop'
+          );
         }
       }
     } else if (phase === 'dropping') {
@@ -2011,17 +2374,20 @@ export function createClawEngine(
         phaseTimer = 0;
         audio.clawSnap();
 
-        // Evaluate all real rigid-body blind boxes inside the 3-prong envelope
+        // Evaluate all real rigid-body blind boxes inside the 3-prong envelope (including live swing offset!)
         clawAssembly.updateWorldMatrix(true, false);
         clawAssembly.getWorldPosition(_vec3A);
         const grabCenterY = _vec3A.y - 0.62;
+        const superGrip = isSuperGripActive();
+        const edgeLimit = superGrip ? 0.3 : 0.24;
+        const centerLimit = superGrip ? 0.54 : 0.46;
 
         const inRange: BoxFootprint[] = [];
         for (const b of boxes) {
           if (b.state !== 'active') continue;
           const m = measureBoxAt(b, _vec3A.x, _vec3A.z);
           const vDist = Math.abs(b.body.position.y - grabCenterY);
-          if (m.edgeDist < 0.24 && m.centerDist < 0.46 && vDist < 0.72) {
+          if (m.edgeDist < edgeLimit && m.centerDist < centerLimit && vDist < 0.75) {
             inRange.push(m);
           }
         }
@@ -2029,7 +2395,7 @@ export function createClawEngine(
 
         // Check if claw landed straddling the gap between two neighboring boxes!
         let wedgedBetweenTwo = false;
-        if (inRange.length >= 2) {
+        if (!superGrip && inRange.length >= 2) {
           const c0 = inRange[0];
           const c1 = inRange[1];
           const sameTier = Math.abs(c0.topY - c1.topY) < 0.45;
@@ -2041,7 +2407,8 @@ export function createClawEngine(
         }
 
         if (wedgedBetweenTwo) {
-          // Real physics: jaws gently wedge & separate the two neighboring boxes instead of glitch-welding through them!
+          // Real physics: jaws wedge & push apart the two neighboring boxes (useful for edge-pushing toward chute!)
+          const pushScale = activeConfig.physics.edgePushStrength || 1.0;
           for (let i = 0; i < 2; i++) {
             const b = inRange[i].box;
             b.body.wakeUp();
@@ -2049,14 +2416,14 @@ export function createClawEngine(
             const dz = b.body.position.z - _vec3A.z;
             const d = Math.max(0.05, Math.hypot(dx, dz));
             b.body.applyImpulse(
-              new CANNON.Vec3((dx / d) * 0.55, 0.22, (dz / d) * 0.55),
+              new CANNON.Vec3((dx / d) * 0.68 * pushScale, 0.24, (dz / d) * 0.68 * pushScale),
               new CANNON.Vec3(0, BOX_H * 0.35, 0)
             );
           }
           audio.boxHit(0.5);
           targetProngAngle = 0.14;
           setHubColor('#ffb020');
-          emitSnapshot('Between two boxes — nudged them apart! Aim over one');
+          registerMissedAttempt('Wedged between two — pushed apart! Aim or edge-push', true);
         } else if (inRange.length > 0) {
           const hit = inRange[0];
           const caught = hit.box;
@@ -2064,13 +2431,41 @@ export function createClawEngine(
           heldBox = caught;
           grabStartCableLen = cableLen;
           snagTimer = 0;
-          gripQuality = THREE.MathUtils.clamp(1 - hit.centerDist / 0.44, 0, 1);
-          // Extreme edge grabs may slip under torque during lift; centered grabs hold solidly
+          pendingWinToken = null;
+          gripQuality = superGrip ? 1 : THREE.MathUtils.clamp(1 - hit.centerDist / 0.44, 0, 1);
+          // Local provisional decision (immediately overridden by server-authoritative /api/claw/attempt during 0.35s grab)
           willSlip =
+            !superGrip &&
             activeConfig.physics.enableSlip &&
             gripQuality < activeConfig.physics.slipThreshold &&
             Math.random() < activeConfig.physics.slipChance;
           slipCableLen = THREE.MathUtils.lerp(CABLE_MIN + 0.35, cableLen - 0.25, Math.random());
+
+          if (callbacks.onRequestAttempt) {
+            const seq = ++attemptSeq;
+            const grabLenSnapshot = cableLen;
+            callbacks
+              .onRequestAttempt({
+                gripQuality,
+                skinName: caught.skin[0],
+                hadContact: true,
+              })
+              .then((decision) => {
+                if (destroyed || seq !== attemptSeq || !decision) return;
+                willSlip = decision.willSlip;
+                if (decision.willSlip) {
+                  slipCableLen = THREE.MathUtils.lerp(
+                    CABLE_MIN + 0.35,
+                    Math.max(CABLE_MIN + 0.4, grabLenSnapshot - 0.25),
+                    decision.slipRatio
+                  );
+                }
+                pendingWinToken = decision.winToken;
+                missedStreak = decision.missedStreak;
+                superGripBoost = decision.superGripReady && missedStreak < getPityMax();
+              })
+              .catch(() => {});
+          }
 
           // Start from box's real offset so it lifts vertically clear BEFORE centering under the hub!
           heldStartOffset.set(
@@ -2097,11 +2492,13 @@ export function createClawEngine(
             THREE.MathUtils.clamp(-(caught.body.position.x - _vec3A.x) * 0.85, -0.28, 0.28)
           );
           targetProngAngle = -0.02;
-          setHubColor('#4fd9a0');
-          emitSnapshot(`Gripping ${caught.skin[0]} blind box!`);
+          setHubColor(superGrip ? '#ffd34d' : '#4fd9a0');
+          emitSnapshot(
+            superGrip ? `MAX GRIP locked onto ${caught.skin[0]}!` : `Gripping ${caught.skin[0]} blind box!`
+          );
         } else {
           targetProngAngle = -0.15;
-          emitSnapshot('Missed — use Side or Top view to center');
+          registerMissedAttempt('Missed — tip edge boxes or center in Side/Top view', true);
         }
       }
     } else if (phase === 'grabbing') {
@@ -2126,7 +2523,7 @@ export function createClawEngine(
         heldBox = null;
         willSlip = false;
         setHubColor('#f0542c');
-        emitSnapshot('Slipped from prongs! Center closer on the box');
+        registerMissedAttempt('Slipped from prongs! Building grip power...');
       }
 
       if (cableLen <= CABLE_MIN + 0.005) {
@@ -2136,8 +2533,12 @@ export function createClawEngine(
           emitSnapshot(`Carrying ${heldBox.skin[0]} blind box to prize chute...`);
         } else {
           phase = 'ready';
-          setHubColor('#ffffff');
-          emitSnapshot('Ready — align the claw and drop');
+          setHubColor(isSuperGripActive() ? '#ffd34d' : '#ffffff');
+          emitSnapshot(
+            isSuperGripActive()
+              ? 'MAX GRIP charged! Next grab has 100% hold'
+              : 'Ready — align the claw and drop'
+          );
         }
       }
     } else if (phase === 'returning') {
@@ -2156,8 +2557,8 @@ export function createClawEngine(
         if (heldBox) {
           // Release grip: gravity drops the rigid body straight down the open chute shaft!
           heldBox.body.wakeUp();
-          heldBox.body.velocity.set((Math.random() - 0.5) * 0.2, -0.8, (Math.random() - 0.5) * 0.2);
-          heldBox.body.angularVelocity.set(2.0, 2.8, -1.6);
+          heldBox.body.velocity.set((Math.random() - 0.5) * 0.16, -0.9, 0.35);
+          heldBox.body.angularVelocity.set(1.8, 2.2, -1.2);
           heldBox = null;
         }
         emitSnapshot('Releasing over prize chute!');
@@ -2170,40 +2571,73 @@ export function createClawEngine(
       if (phaseTimer > 1.0 && !pendingWinSkin) {
         phase = 'ready';
         lastAimKey = '';
-        setHubColor('#ffffff');
+        setHubColor(isSuperGripActive() ? '#ffd34d' : '#ffffff');
         emitSnapshot('Ready — align the claw and drop');
       }
-    } else if (phase === 'celebrating') {
-      winDelayTimer += dt;
-      if (winDelayTimer > 0.85 && pendingWinSkin) {
-        const caught = pendingWinSkin;
-        pendingWinSkin = null;
-        phase = 'ready';
-        targetProngAngle = 0.24;
-        setHubColor('#ffffff');
-        const remaining = boxes.filter((b) => b.state === 'active').length;
-        if (remaining === 0) {
-          populateBoxes(false);
-        } else {
-          emitSnapshot('Ready — align the claw and drop');
+    } else if (phase === 'dispensing') {
+      dispenseTimer += dt;
+      if (wonBox) {
+        const b = wonBox.body;
+        // Gently assist forward roll down the inclined ramp so box never stalls inside the dark chute
+        if (b.position.z < 1.18) {
+          b.wakeUp();
+          b.applyForce(new CANNON.Vec3((CHUTE_X - b.position.x) * 8, -1.2, 4.6));
         }
-        callbacks.onBoxCaught(caught);
+
+        // Push the translucent acrylic pickup flap open dynamically as the box emerges through z = 0.92..1.35!
+        if (b.position.z > 0.88) {
+          const pushTarget = -THREE.MathUtils.clamp((b.position.z - 0.84) * 2.1, 0.25, 1.05);
+          if (pickupDoorAngle > pushTarget) {
+            pickupDoorVel -= 14 * dt;
+          }
+          if (!dispenseConfettiFired && b.position.z > 1.02) {
+            dispenseConfettiFired = true;
+            audio.boxHit(0.65);
+            pulseHaptic(22);
+            spawnBayConfetti(CHUTE_X, 0.92, 1.38);
+          }
+        }
+
+        // Settle the box proudly inside the illuminated pickup bay & invite player to click/claim!
+        const reachedBay = b.position.z >= 1.16 && b.position.y <= 0.98 && dispenseTimer > 0.55;
+        if (reachedBay || dispenseTimer > 1.65) {
+          if (!dispenseConfettiFired) {
+            dispenseConfettiFired = true;
+            spawnBayConfetti(CHUTE_X, 0.92, 1.38);
+          }
+          b.velocity.set(0, 0, 0);
+          b.angularVelocity.set(0, 0, 0);
+          b.position.set(CHUTE_X, 0.72, 1.28);
+          b.quaternion.setFromEuler(-0.34, 0.16, 0.04);
+          b.sleep();
+          wonBox.mesh.position.set(b.position.x, b.position.y, b.position.z);
+          wonBox.mesh.quaternion.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+          phase = 'pickup';
+          audio.tick();
+          emitSnapshot(`${wonBox.skin[0]} arrived! Click the glowing pickup bay to open`);
+        }
+      }
+    } else if (phase === 'pickup') {
+      // Gently float/bob spotlight highlight while the translucent flap stays propped open over the prize box
+      if (wonBox) {
+        wonBox.mesh.position.y = 0.72 + Math.sin(animClock * 3.2) * 0.012;
       }
     }
 
     audio.motor(motorActive);
 
-    // 5. Update gantry, pendulum swing, cable, prongs & live volumetric beam
+    // 5. Update gantry, lively arcade pendulum swing (甩爪), cable, prongs & live volumetric beam
     const vx = (clawX - prevClawX) / Math.max(0.004, dt);
     const vz = (clawZ - prevClawZ) / Math.max(0.004, dt);
     prevClawX = clawX;
     prevClawZ = clawZ;
 
-    const targetSwayZ = THREE.MathUtils.clamp(vx * 0.12, -0.26, 0.26);
-    const targetSwayX = THREE.MathUtils.clamp(-vz * 0.12, -0.26, 0.26);
-    swayVZ += ((targetSwayZ - swayZ) * 44 - swayVZ * 5.8) * dt;
+    const swingDamp = phase === 'ready' || phase === 'dropping' ? 4.2 : 5.8;
+    const targetSwayZ = THREE.MathUtils.clamp(vx * 0.16, -0.34, 0.34);
+    const targetSwayX = THREE.MathUtils.clamp(-vz * 0.16, -0.34, 0.34);
+    swayVZ += ((targetSwayZ - swayZ) * 42 - swayVZ * swingDamp) * dt;
     swayZ += swayVZ * dt;
-    swayVX += ((targetSwayX - swayX) * 44 - swayVX * 5.8) * dt;
+    swayVX += ((targetSwayX - swayX) * 42 - swayVX * swingDamp) * dt;
     swayX += swayVX * dt;
 
     bridgeGroup.position.z = clawZ;
@@ -2220,27 +2654,35 @@ export function createClawEngine(
       prongPivots[i].rotation.z = prongAngle;
     }
 
-    // Sync world matrices so soft prong contact forces & grip controller match exact 3D claw pose
+    // Sync world matrices so arcade edge-push prong contact forces & grip controller match exact 3D claw pose
     cabinet.updateMatrixWorld(true);
     clawAssembly.getWorldPosition(_vec3A);
 
-    // Soft bounded prong-tip contact nudging (replaces infinite-mass teleporting kinematic colliders!)
+    // Arcade Edge-Push & Swing-Whip Prong Physics (卡边推落 / 甩爪推盒!)
     if (!heldBox && (phase === 'dropping' || phase === 'grabbing')) {
+      const pushScale = activeConfig.physics.edgePushStrength || 1.0;
+      const swingBoost = dropHadSwing ? 1.45 : 1.0;
       for (let i = 0; i < 3; i++) {
         prongTipMarkers[i].getWorldPosition(_vec3B);
         for (const b of boxes) {
           if (b.state !== 'active') continue;
           const m = measureBoxAt(b, _vec3B.x, _vec3B.z);
           const dy = _vec3B.y - b.body.position.y;
-          if (m.edgeDist < 0.045 && Math.abs(dy) < m.halfY + 0.045) {
+          if (m.edgeDist < 0.075 && Math.abs(dy) < m.halfY + 0.07) {
             b.body.wakeUp();
             const px = b.body.position.x - _vec3B.x;
             const pz = b.body.position.z - _vec3B.z;
             const pd = Math.max(0.04, Math.hypot(px, pz));
-            const fMag = 6.5;
+            // Clipping the top shoulder of a box imparts a strong sideways toppling push (卡边推落!)
+            const nearChute =
+              b.body.position.x < CHUTE_X + CHUTE_W / 2 + 0.55 &&
+              b.body.position.z > CHUTE_Z - CHUTE_D / 2 - 0.55;
+            const fMag = (nearChute ? 12.5 : 8.5) * pushScale * swingBoost;
+            const swingForceX = swayVZ * 2.4;
+            const swingForceZ = -swayVX * 2.4;
             b.body.applyForce(
-              new CANNON.Vec3((px / pd) * fMag, 0, (pz / pd) * fMag),
-              new CANNON.Vec3(0, THREE.MathUtils.clamp(dy, -0.22, 0.22), 0)
+              new CANNON.Vec3((px / pd) * fMag + swingForceX, -1.2, (pz / pd) * fMag + swingForceZ),
+              new CANNON.Vec3(0, THREE.MathUtils.clamp(dy, -0.2, 0.28), 0)
             );
           }
         }
@@ -2251,6 +2693,7 @@ export function createClawEngine(
     if (heldBox) {
       const b = heldBox.body;
       b.wakeUp();
+      const superGrip = isSuperGripActive();
 
       // Lift vertically clear of neighbors BEFORE smoothly centering under the claw hub!
       const liftProgress =
@@ -2270,8 +2713,9 @@ export function createClawEngine(
       const errZ = tz - b.position.z;
       const errDist = Math.hypot(errX, errY, errZ);
 
-      // Physical snag/slip guard: if held box gets blocked/wedged by neighbors, release cleanly instead of bungee-glitches!
-      if ((phase === 'lifting' || phase === 'returning') && errDist > 0.56) {
+      // Physical snag/slip guard: MAX GRIP powers cleanly through minor neighbor snags!
+      const snagLimit = superGrip ? 0.92 : 0.56;
+      if ((phase === 'lifting' || phase === 'returning') && errDist > snagLimit) {
         snagTimer += dt;
         if (snagTimer > 0.16) {
           audio.slip();
@@ -2279,22 +2723,23 @@ export function createClawEngine(
           willSlip = false;
           snagTimer = 0;
           setHubColor('#f0542c');
-          emitSnapshot('Snagged on neighbor — slipped from prongs!');
+          registerMissedAttempt('Snagged on neighbor — slipped from prongs!');
         }
       } else {
         snagTimer = Math.max(0, snagTimer - dt * 2);
       }
 
       if (heldBox) {
-        const kp = 125 + gripQuality * 45;
+        const kp = (125 + gripQuality * 45) * (superGrip ? 1.4 : 1.0);
         const kd = 15;
-        const fx = THREE.MathUtils.clamp(errX * kp - b.velocity.x * kd, -24, 24);
+        const maxLat = superGrip ? 34 : 24;
+        const fx = THREE.MathUtils.clamp(errX * kp - b.velocity.x * kd, -maxLat, maxLat);
         const fy = THREE.MathUtils.clamp(
           errY * kp - b.velocity.y * kd + b.mass * Math.abs(activeConfig.physics.gravity),
           -18,
-          42
+          superGrip ? 52 : 42
         );
-        const fz = THREE.MathUtils.clamp(errZ * kp - b.velocity.z * kd, -24, 24);
+        const fz = THREE.MathUtils.clamp(errZ * kp - b.velocity.z * kd, -maxLat, maxLat);
         b.applyForce(new CANNON.Vec3(fx, fy, fz));
 
         // Rotational grip alignment with gentle pendulum & edge-grab wobble
@@ -2324,10 +2769,11 @@ export function createClawEngine(
 
     // 7. Advance cannon-es 3D rigid-body physics world (true sleep-skip when idle & every active box is sleeping!)
     const boxesAllAsleep = boxes.every(
-      (b) => b.state !== 'active' || b.body.sleepState === CANNON.Body.SLEEPING
+      (b) => (b.state !== 'active' && b.state !== 'won') || b.body.sleepState === CANNON.Body.SLEEPING
     );
     const clawMoved = Math.abs(vx) > 0.001 || Math.abs(vz) > 0.001;
-    const isPhysicsIdle = phase === 'ready' && ilen < 0.01 && !heldBox && boxesAllAsleep;
+    const isPhysicsIdle =
+      phase === 'ready' && ilen < 0.01 && !heldBox && !wonBox && boxesAllAsleep;
 
     if (!isPhysicsIdle) {
       world.step(1 / 60, dt, 3);
@@ -2336,10 +2782,12 @@ export function createClawEngine(
       // Sync visual Three.js blind box meshes from rigid bodies & check universal chute win sensor
       for (const b of boxes) {
         if (b.state === 'removed') continue;
+        // Don't overwrite the settled floating box pose during 'pickup'
+        if (b === wonBox && phase === 'pickup') continue;
         b.mesh.position.set(b.body.position.x, b.body.position.y, b.body.position.z);
         b.mesh.quaternion.set(b.body.quaternion.x, b.body.quaternion.y, b.body.quaternion.z, b.body.quaternion.w);
 
-        // Universal Prize Chute Sensor: catches ANY box that drops or gets knocked into the open shaft!
+        // Universal Prize Chute Sensor: catches ANY box that drops OR gets edge-pushed into the open shaft!
         if (
           b.state === 'active' &&
           b.body.position.y < FLOOR_Y - 0.14 &&
@@ -2348,27 +2796,30 @@ export function createClawEngine(
         ) {
           triggerChuteWin(b);
         }
-
-        if (b.state === 'won' && b.body.position.y < 0.72) {
-          b.state = 'removed';
-          b.mesh.visible = false;
-          world.removeBody(b.body);
-        }
       }
       syncBoxContactShadows();
     }
 
-    // 8. Update 3D Joystick, DROP button & Pickup Chute flap animation
+    // 8. Update 3D Joystick, DROP button, Pickup Chute flap & Dispenser Bay Glow
     joyTiltX = THREE.MathUtils.damp(joyTiltX, phase === 'ready' ? iz * 0.36 : 0, 14, dt);
     joyTiltZ = THREE.MathUtils.damp(joyTiltZ, phase === 'ready' ? -ix * 0.36 : 0, 14, dt);
     joyPivot.rotation.set(joyTiltX, 0, joyTiltZ);
 
     btnPress = THREE.MathUtils.damp(btnPress, 0, 11, dt);
     dropBtnMesh.position.y = 1.845 - btnPress * 0.04;
+    dropBtnGlowSprite.position.y = 1.9 - btnPress * 0.04;
 
-    pickupDoorVel += (-pickupDoorAngle * 38 - pickupDoorVel * 5.2) * dt;
+    const restDoorAngle = phase === 'pickup' ? -0.82 : 0;
+    pickupDoorVel += ((restDoorAngle - pickupDoorAngle) * 34 - pickupDoorVel * 5.6) * dt;
     pickupDoorAngle += pickupDoorVel * dt;
-    pickupDoorPivot.rotation.x = THREE.MathUtils.clamp(pickupDoorAngle, -1.08, 0.15);
+    pickupDoorPivot.rotation.x = THREE.MathUtils.clamp(pickupDoorAngle, -1.12, 0.12);
+
+    const bayActive = phase === 'dispensing' || phase === 'pickup';
+    const bayLightTarget = bayActive ? 2.6 + Math.sin(animClock * 4.5) * 0.35 : 0.45;
+    pickupBayLight.intensity = THREE.MathUtils.damp(pickupBayLight.intensity, bayLightTarget, 7, dt);
+    const pickupGlowMat = pickupGlowSprite.material as THREE.SpriteMaterial;
+    const baySpriteTarget = bayActive ? 0.56 + Math.sin(animClock * 4.5) * 0.08 : 0.18;
+    pickupGlowMat.opacity = THREE.MathUtils.damp(pickupGlowMat.opacity, baySpriteTarget, 7, dt);
 
     // 9. Update Drop Reticle & Volumetric Targeting Cone beneath the claw (cached when idle!)
     if (aimDirty || clawMoved || phase !== 'ready' || !cachedAimResult) {
@@ -2379,9 +2830,12 @@ export function createClawEngine(
     const showAim = phase === 'ready' || phase === 'dropping';
     reticleGroup.visible = showAim;
     beamCone.visible = showAim;
-    const reticleHex = aimNow.betweenTwo ? '#f59e0b' : '#f0542c';
+    const superGrip = isSuperGripActive();
+    const reticleHex = superGrip ? '#f59e0b' : aimNow.betweenTwo ? '#f59e0b' : '#f0542c';
     reticleOuterMat.color.set(reticleHex);
     reticleDotMat.color.set(reticleHex);
+    beamMat.color.set(superGrip ? '#ffe082' : '#fff2cc');
+    beamMat.opacity = superGrip ? 0.11 : 0.068;
     reticleGroup.position.set(clawX, aimNow.surfaceY + 0.025, clawZ);
     const reticleScale = 1 + Math.sin(animClock * 6) * 0.05;
     reticleOuter.scale.set(reticleScale, reticleScale, 1);
@@ -2420,7 +2874,11 @@ export function createClawEngine(
     for (let i = 0; i < steps; i++) {
       stepSimulation(subDt);
     }
-    renderer.render(scene, camera);
+    if (composer) {
+      composer.render();
+    } else {
+      renderer.render(scene, camera);
+    }
 
     if (isSoftwareGl) {
       afterDraw(tick);
@@ -2439,6 +2897,9 @@ export function createClawEngine(
       padMoveZ = dz;
     },
     dropClaw,
+    claimPickupBox,
+    activateSuperGrip,
+    syncServerPity,
     setCameraPreset,
     restock,
     setMuted(muted: boolean) {
@@ -2485,6 +2946,7 @@ export function createClawEngine(
 
       // Ensure any newly configured blind box skins are built and ready
       buildSkinMaterials();
+      emitSnapshot();
     },
     setPaused(nextPaused: boolean) {
       if (paused === nextPaused) return;
@@ -2512,9 +2974,13 @@ export function createClawEngine(
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('resize', onResize);
+      canvas.removeEventListener('pointerdown', onCanvasPointerDown);
+      canvas.removeEventListener('pointerup', onCanvasPointerUp);
+      canvas.removeEventListener('pointermove', onCanvasPointerMove);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       for (const ev of wakeEvents) window.removeEventListener(ev, audio.wake, true);
 
+      composer?.dispose();
       controls.dispose();
       audio.dispose();
       envTex.dispose();

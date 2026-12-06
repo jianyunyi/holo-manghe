@@ -26,12 +26,12 @@
 
 ## 核心特性
 
-- **精品潮玩机柜建模**：3D 挤出倒角 Holo 金色星星顶雕、26 颗单 Draw Call `InstancedMesh` 跑马灯珠、防眩光午夜蓝灯箱、蚀刻亚克力玻璃与黄铜玻璃夹、四柱内嵌暖光灯管、水磨石台面、实时 7 段数码 LED 计数屏、波纹橡胶摇杆套、发光投币口与向下聚光锥。
-- **cannon-es 真实 3D 刚体物理**：12 个盲盒具备真实质量、摩擦与碰撞音效；左下角出奖口为真实物理镂空通道；支持双盒缝隙识别（瞄准两盒缝隙时准星变琥珀色，下爪后轻推分开两盒避免穿模）、先垂直抬升再居中防刮碰、偏心打滑/卡阻脱爪与重力自由落井。
-- **概率抽卡 + 收藏图鉴墙**：开盒支持稀有度权重抽取、每盒保底 Rare+ 槽位、Ultra Rare 累抽保底计数器与首获 `NEW` 徽标；右上角可随时打开**收藏图鉴墙**查看已解锁闪卡、累计抽中次数（`×N`）、未解锁剪影、实时概率公示与保底进度，收藏记录自动持久化至 `localStorage`。
-- **移动端竖屏 + 360° 虚拟摇杆适配**：根据屏幕宽高比动态调整 3D 机柜取景视角；移动端自动切换为 360° 模拟虚拟摇杆与大号 `DROP` 按钮，支持安全区（`safe-area-inset`）避让及触觉震动反馈（`navigator.vibrate`）。
-- **零重新打包外置 JSON 配置**：内置 `public/config.json`，部署后直接修改 JSON 即可热更新机柜品牌文案、物理抓取难度、盲盒配色皮肤、抽卡概率/保底与卡池配置。
-- **两段式无缝开盒体验**：抓中的盲盒系列会原样带入 Stage 2，支持拖拽锯齿拉条或点击撕开盒盖，呈现多层全息反光、视差立体浮出且眼球会跟随光标转动的 3D 收藏卡。
+- **精品潮玩机柜建模与光影进阶**：3D 挤出倒角 Holo 金色星星顶雕、26 颗单 Draw Call `InstancedMesh` 跑马灯珠、防眩光午夜蓝灯箱、蚀刻亚克力玻璃与黄铜玻璃夹、四柱内嵌暖光灯管、水磨石台面、实时 7 段数码 LED 计数屏、波纹橡胶摇杆套与向下聚光锥；桌面端高配档开启半分辨率轻量 `UnrealBloomPass`，全档位灯管/按钮/爪芯配备径向发光光晕。
+- **取物仓倾斜滑道与仪式感开盒**：盲盒落入真实镂空出奖井后，沿下柜倾斜滑道物理滚落、撞开半透明取物门并停留在发光取物口，镜头自动聚焦推近，支持直接点击 3D 取物仓盲盒（或点击按钮 / 按空格）无缝衔接 Stage 2 拉条开盒。
+- **cannon-es 真实刚体物理与街机技巧玩法**：支持**甩爪惯性**（轻推摇杆后立刻下爪可借惯性扫抓/推盒）、**卡边推落**（用爪尖轻推靠近出奖井边缘的盲盒直接滚落出奖）、双盒缝隙识别以及**抓力能量条 / 累计抓取保底**（连续未抓中自动充能至 `100% MAX GRIP`，下次下爪零滑脱且抓力强化）。
+- **概率卡池 + SSR 隐藏款 + Holo Coins 收藏图鉴**：每盒动态开出 3～5 张收藏卡，含低概率 **✦✦ SSR 隐藏款（Eclipse Nova）** 与累抽保底；重复卡自动分解为 **✦ Holo Coins**，可在收藏图鉴墙内直接兑换 `MAX GRIP` 充能或合成一张未解锁卡片。
+- **微信 / 抖音 H5 营销活动与服务端防篡改**：内置 `WeixinJSBridgeReady` / `ToutiaoJSBridgeReady` 音频自动唤醒、一键 Canvas 合成带真实二维码的战绩分享海报（支持长按保存与 PNG 下载），以及基于 Express `server.ts` 的服务端权威判定与 HMAC 一次性中奖票据校验。
+- **移动端竖屏 + 360° 虚拟摇杆 + 零打包外置配置**：支持移动端 360° 虚拟摇杆、安全区避让与触觉震动；通过 `public/config.json` 即可热更新品牌文案、物理参数、盲盒皮肤与卡池掉率。
 
 ---
 
@@ -39,13 +39,78 @@
 
 | 按键 / 控件 | 功能 |
 | :--- | :--- |
-| `W A S D` / `方向键` / 底部方向键 / 移动端 360° 虚拟摇杆 | 移动三轴天车与机械爪 |
-| `Space` / `Enter` / `Drop Claw` 按钮 | 下爪抓取盲盒 |
+| `W A S D` / `方向键` / 底部方向键 / 移动端 360° 虚拟摇杆 | 移动三轴天车与机械爪（快速甩动摇杆后下爪可触发「甩爪」惯性） |
+| `Space` / `Enter` / `Drop Claw` 按钮 | 下爪抓取 / 处于取物态时打开取物口盲盒 |
+| 直接点击发光的 3D 取物口盲盒 | 拾取滑出的盲盒进入 Stage 2 拆盒 |
 | `C` / `Front · Side · Top` | 切换正面 / 侧面 / 俯视对准视角（亦支持鼠标/单指拖拽旋转、双指或滚轮缩放） |
-| `G` / 右上角 `Album` 按钮 | 打开 / 关闭收藏图鉴墙（查看已收集卡片、概率与 Ultra 保底进度） |
+| `G` / 右上角 `Album` 按钮 | 打开 / 关闭收藏图鉴墙（查看已收集卡片、概率、保底进度并用 Holo Coins 兑换） |
 | `R` / `Restock` 按钮 | 从顶部雨落补货全部 12 个刚体盲盒 |
 | `H` / `Hide Controls` | 收起 / 展开底部控制条 |
-| 拆盒界面拖拽拉条或点击盲盒 | 撕开拉条并弹出全息收藏卡，悬停卡片触发全息反光与视线追踪表情 |
+| 拆盒界面拖拽拉条或点击盲盒 | 撕开拉条并弹出全息收藏卡，完成后点击 `Share Poster` 生成带二维码的战绩海报 |
+
+---
+
+## 微信 / 抖音小游戏与外部 H5 营销活动页适配指南
+
+本项目已内置针对 **微信浏览器（WeChat H5）、微信小程序 `<web-view>`、抖音 / 头条 App 内嵌 H5 及小游戏容器** 的全套生产级适配能力，按以下四个步骤即可直接上线营销活动：
+
+### 1. 微信 / 抖音浏览器 Web Audio 音频自动唤醒
+
+移动端微信 iOS WebView 与抖音内嵌浏览器默认会锁定 `AudioContext`，导致首击静音或切回前台后无声。项目已在 `src/utils/h5Bridge.ts` 与 `src/engine/audio.ts` 中自动完成以下适配：
+
+- **微信 WebView**：监听 `WeixinJSBridgeReady`（若桥接已就绪则立即调用 `WeixinJSBridge.invoke('getNetworkType', {}, wake)`）在 iOS 微信中提前解冻 Web Audio。
+- **抖音 / 头条 / 支付宝 WebView**：同步监听 `ToutiaoJSBridgeReady`、`AlipayJSBridgeReady` 与首次捕获阶段 `touchstart` / `pointerdown`。
+- **切后台恢复**：监听 `visibilitychange` 与 `pageshow`，玩家转发海报或切回活动页时自动 `ctx.resume()` 恢复音效。
+
+> 如需在微信 H5 中自定义分享卡片标题/缩略图，只需在后端签发微信 JSSDK 签名，并在 `index.html` 引入 `https://res.wx.qq.com/open/js/jweixin-1.6.0.js`，配置 `wx.updateAppMessageShareData` 与 `wx.updateTimelineShareData` 即可。
+
+### 2. 嵌入微信小程序 / 抖音小游戏 `<web-view>` 通信
+
+当 H5 页面通过 `<web-view src="https://你的域名/" />` 嵌入微信或抖音小程序时：
+
+1. **配置业务域名**：在微信公众平台 / 抖音开发者后台将该 H5 的 HTTPS 域名加入「业务域名」白名单（需启用 HTTPS 并部署校验文件至 `public/`）。
+2. **动态更新小程序转发标题**：拆盒展示卡片后，`src/utils/h5Bridge.ts` 中的 `notifyMiniProgramShare()` 会自动向宿主发送消息：
+   ```ts
+   // 微信/抖音小程序 <web-view bindmessage="onWebMessage" /> 中接收：
+   // { type: 'holo_claw_share', title, cardName, rarity, receiptId }
+   ```
+   小程序侧只需在 `onWebMessage` 缓存最新 `title` 并在 `onShareAppMessage()` 中返回，即可实现「抽中 SSR 后右上角转发自动带上战绩标题」。
+3. **小游戏纯 Canvas 容器迁移建议**：若需要打包为原生微信小游戏 / 抖音小游戏（非 `<web-view>`），保留 `src/engine/claw/`（Three.js + cannon-es）直接绑定小游戏主 `canvas` 并引入官方 `weapp-adapter`；将 Stage 2 DOM 拆盒层改为 Three.js 3D 卡片展示或轻量 Canvas 2D 动效即可，服务端 `/api/*` 协议与 `public/config.json` 配置可 100% 复用。
+
+### 3. 一键合成带二维码的 Canvas 战绩分享海报
+
+在 Stage 2 拆盒展开卡片后，底部会自动出现 **`Share Poster`**（抽中 Ultra Rare / SSR Hidden 时高亮为鎏金 **`Share Ultra Poster` / `Share SSR Poster`**）按钮：
+
+- 由 `src/utils/sharePoster.ts` 在离屏 `900×1440` 高清 Canvas 上实时合成：自动选取本次最高稀有度卡片、叠加真实 WebP 分层角色立绘与全息金属卡框、印制服务端核验编号（`VERIFIED DROP #XXXXXXXX`），并使用 `qrcode` 库生成**真实可扫二维码**。
+- **微信 / 抖音长按保存适配**：弹窗内渲染的是标准 PNG `<img>`（显式开启 `-webkit-touch-callout: default`），微信/抖音用户**直接长按海报即可保存相册或发送给好友**；桌面端与普通手机浏览器同时支持一键下载 PNG 与复制活动链接。
+- **自定义推广二维码落地页**：默认二维码指向当前页纯净 URL 并附带 `?from=poster&card=<编号>`；若活动需要带上渠道号/邀请人 UID，可在 `src/utils/sharePoster.ts` 中调整 `getSafeShareUrl({ from: 'poster', inviter: uid })`。
+
+### 4. 服务端权威防篡改判定（防止前端篡改抓力与掉率）
+
+为防止营销活动中被抓包/控制台修改 `config.json`、强制 `enableSlip = false` 或伪造 SSR 中奖结果，项目通过全栈 Express 后端 **`server.ts`** 实现了完整的服务端权威判定链路：
+
+```text
+1. 页面启动   POST /api/session
+              └─ 服务端签发 HMAC Bearer 会话令牌（仅存前端 JS 内存，不落 localStorage）
+
+2. 机械爪抓取 POST /api/claw/attempt  { gripQuality, skinName, hadContact, edgePushed }
+              └─ 服务端结合服务端本地 config.json 与服务端记录的 missedStreak/保底状态，
+                 使用 CSPRNG (crypto.randomInt) 独立判定是否打滑；
+                 通过校验后签发带过期时间的【一次性 HMAC winToken】（防重放、防伪造、限频）
+
+3. 取物拆盒   POST /api/gacha/open    { winToken }
+              └─ 服务端 timingSafeEqual 验签并原子核销 winToken，
+                 由服务端执行 3~5 张卡池抽取、Rare+/Ultra/SSR 保底与重复卡转金币，
+                 返回 cards、coinsEarned 与核验回执 receiptId
+
+4. 积分兑换   POST /api/coins/spend   { action: 'super_grip' | 'craft_card' }
+              └─ 服务端校验真实金币余额并扣减，激活服务端 MAX GRIP 标记或发放未解锁卡
+```
+
+**生产环境上线 Checklist（营销活动必读）**：
+- **环境变量密钥**：在生产服务器配置环境变量 `SESSION_SECRET`（32 位以上随机字符串），避免多实例重启导致会话签名不一致。
+- **接入真实账号与持久化存储**：`server.ts` 当前使用内存 `Map` 保存演示会话；正式营销活动建议将 `sessions` 替换为 **Redis**（存储一次性 `winToken` 核销与限频计数）+ **PostgreSQL / MySQL**（绑定微信 OpenID / 抖音 UnionID 记录中奖流水、库存扣减与实物发奖核销）。
+- **静态托管降级兼容**：若你只部署纯静态前端（如 GitHub Pages 无 Node 后端），`src/services/gameApi.ts` 会自动检测 `/api/session` 不可达并平滑回退至本地演示模式，保证静态预览依然完整可玩。
 
 ---
 
@@ -53,36 +118,43 @@
 
 为确保桌面端高画质与中低端手机的流畅低发热体验，渲染与物理管线内置四项深度优化：
 
-1. **静态机柜几何合批与实例化（降低 Draw Call）**：使用 `BufferGeometryUtils.mergeGeometries` 将约 70 个机柜静态零件（立柱、脚垫、饰条、玻璃夹、螺丝、灯带框架、摇杆底座等）按材质分组合批，同时将控制台 7 条彩虹灯带合并为单个 `InstancedMesh`，与 26 颗 `InstancedMesh` 跑马灯珠共同将静态机柜 Draw Call 压缩至个位数。
-2. **贴图分辨率与阴影三档设备分级**：启动时通过 `detectQualityProfile()` 结合屏幕尺寸、`devicePixelRatio` 与 WebGL 能力自动判定 `high / medium / low` 三档——自动缩放程序化 `CanvasTexture` 分辨率（`1.0x / 0.75x / 0.5x`）、像素比与各向异性过滤；低配移动端自动关闭实时 `PCFSoftShadowMap`，改用预烘焙的柔和接触阴影 `InstancedMesh` 贴地渲染，大幅节省显存与 GPU 填充率。
-3. **物理引擎待机休眠与瞄准缓存**：未操作且全部刚体盲盒进入 `sleep` 状态、机械爪处于 `ready` 待机时，跳过 `cannon-es` 的 `world.step()`、盲盒矩阵同步与 AABB 瞄准扫描，仅维持轻量灯珠与顶雕旋转动画，显著降低发热与耗电。
-4. **首屏优先加载 + 空闲后台分片预热**：首屏仅优先解码 Sparkle 吉祥物核心图层与 5 张机柜海报主体图，其余 20 张 Stage 2 角色表情分层图推迟至浏览器空闲时段（`requestIdleCallback`）后台静默预热，抓中盲盒进入出奖通道时立即触发即时预热确保零白屏。
+1. **静态机柜几何合批与实例化（降低 Draw Call）**：使用 `BufferGeometryUtils.mergeGeometries` 将约 70 个机柜静态零件按材质分组合批，同时将控制台彩虹灯带与 26 颗跑马灯珠合并为 `InstancedMesh`，将静态机柜 Draw Call 压缩至个位数。
+2. **贴图分辨率、阴影与辉光三档设备分级**：启动时通过 `detectQualityProfile()` 自动判定 `high / medium / low` 三档——自动缩放程序化 `CanvasTexture` 分辨率（`1.0x / 0.75x / 0.5x`）与各向异性过滤；低配移动端关闭实时阴影改用预烘焙柔和接触阴影 `InstancedMesh`；`UnrealBloomPass` 仅在桌面高配独立/核显硬件加速环境启用。
+3. **物理引擎待机休眠与瞄准缓存**：未操作且全部刚体盲盒进入 `sleep` 状态、机械爪处于 `ready` 待机时，跳过 `cannon-es` 的 `world.step()` 与 AABB 扫描，仅维持轻量灯珠与顶雕旋转动画，降低手机发热耗电。
+4. **首屏优先加载 + 空闲后台分片预热**：首屏仅优先解码 Sparkle 吉祥物与 5 张海报主体图，其余 20 张 Stage 2 角色表情图层推迟至 `requestIdleCallback` 后台预热，盲盒落井滑出时立即预热确保零白屏。
 
 ---
 
 ## 项目结构
 
 ```text
+├── server.ts                          # Express 全栈服务端（权威抓取/抽卡判定、HMAC 票据、Vite 挂载）
 ├── docs/                              # README 展示截图
 ├── public/
-│   └── config.json                    # 外置业务配置（机柜文案、物理、皮肤、抽卡概率、卡池）
+│   └── config.json                    # 外置业务配置（机柜文案、物理/保底、皮肤、SSR 卡池与金币分解）
 ├── src/
 │   ├── assets/art/                    # 角色与吉祥物分层素材（*.webp）
 │   ├── components/
-│   │   ├── CollectionDrawer.tsx       # 收藏图鉴墙弹窗（已解锁卡片、计数、概率与保底）
-│   │   ├── UnboxOverlay.tsx           # Stage 2：3D 拆盲盒 DOM 结构与顶栏
+│   │   ├── CollectionDrawer.tsx       # 收藏图鉴墙（SSR 隐藏款、Holo Coins 余额与积分兑换）
+│   │   ├── SharePosterModal.tsx       # 战绩分享海报预览弹窗（长按保存 / 下载 PNG / 复制链接）
+│   │   ├── UnboxOverlay.tsx           # Stage 2：3D 拆盲盒与分享海报入口
 │   │   └── VirtualJoystick.tsx        # 移动端 360° 模拟虚拟摇杆组件
 │   ├── data/
 │   │   ├── art.ts                     # 角色素材坐标、分层按需预热与默认皮肤/卡片数据
-│   │   └── config.ts                  # config.json 加载器、概率抽卡算法与本地图鉴持久化
+│   │   └── config.ts                  # config.json 加载器、概率抽卡算法与本地缓存
+│   ├── services/
+│   │   └── gameApi.ts                 # 服务端权威接口 SDK（内存 Bearer 会话、票据兑换、静默降级）
+│   ├── utils/
+│   │   ├── h5Bridge.ts                # 微信/抖音音频唤醒监听与小程序 web-view 通信桥
+│   │   └── sharePoster.ts             # 900×1440 Canvas 战绩海报合成与真实二维码生成
 │   ├── engine/
-│   │   ├── audio.ts                   # Web Audio 合成音效（马达、下爪、纸盒碰撞、滑落、开盒）
+│   │   ├── audio.ts                   # Web Audio 合成音效（已内置微信/抖音唤醒桥）
 │   │   ├── holoEngine.ts              # Stage 2：拆盲盒撕拉交互、卡片弹出、全息卡面物理引擎
 │   │   └── claw/
-│   │       ├── clawEngine.ts          # Stage 1：Three.js 3D 娃娃机（合批/分级/休眠）+ cannon-es 物理
-│   │       └── textures.ts            # 分级缩放程序化 CanvasTexture 与预烘焙接触阴影
-│   ├── App.tsx                        # 主页面、图鉴状态管理与桌面/移动端控制台
-│   └── index.css                      # 全局样式、移动端竖屏响应式布局、图鉴墙与卡片全息样式
+│   │       ├── clawEngine.ts          # Stage 1：Three.js 3D 娃娃机（滑道/辉光/合批）+ cannon-es 物理
+│   │       └── textures.ts            # 分级缩放程序化 CanvasTexture、接触阴影与径向光晕贴图
+│   ├── App.tsx                        # 主页面、抓力能量条、取物口交互与控制台
+│   └── index.css                      # 全局样式、SSR 全息样式、海报弹窗与移动端响应式布局
 ```
 
 ---
@@ -91,18 +163,14 @@
 
 ### 零、零代码快速配置（推荐：`public/config.json`）
 
-无需修改 TypeScript 代码或重新打包，直接编辑 `public/config.json`（构建后位于 `dist/config.json`）并刷新页面即可生效：
+无需修改 TypeScript 代码或重新打包，直接编辑 `public/config.json`（服务端会自动监听文件修改时间热重载）：
 
 ```json
 {
   "cabinet": {
     "brand": "holo",
     "marqueeTitle": "BLIND BOX CLAW",
-    "marqueeSubtitle": "SERIES 01 ★ 5 HOLO CARDS INSIDE",
-    "sideSubtitle": "BLIND BOX ARCADE  ·  SERIES 01",
-    "modelCode": "MODEL HC-01",
-    "posterTitle": "COLLECT ALL 5 HOLO CHARACTERS",
-    "posterFooter": "TOKYO BOUTIQUE EDITION  ·  FREE PLAY ★"
+    "marqueeSubtitle": "SERIES 01 ★ 3–5 CARDS + SSR HIDDEN"
   },
   "physics": {
     "gravity": -14.5,
@@ -110,98 +178,47 @@
     "clawSpeed": 1.65,
     "enableSlip": true,
     "slipThreshold": 0.24,
-    "slipChance": 0.5
+    "slipChance": 0.5,
+    "pityMaxPowerAfter": 3,
+    "edgePushStrength": 1.0
   },
-  "skins": [
-    { "name": "Cobalt", "color": "#2b3ff0" },
-    { "name": "Ember", "color": "#f0542c" }
-  ],
   "gacha": {
-    "cardsPerBox": 5,
+    "cardsPerBoxMin": 3,
+    "cardsPerBoxMax": 5,
     "pityUltraAfter": 3,
     "guaranteeRarePerBox": true,
-    "tierWeights": { "common": 58, "rare": 32, "ultra": 10 }
-  },
-  "cards": [
-    { "name": "Blip", "key": "blip", "type": "Spark", "no": "014", "tier": "common", "label": "Common", "mark": "●", "weight": 1.1 }
-  ]
+    "tierWeights": { "common": 55, "rare": 30, "ultra": 12, "secret": 3 },
+    "duplicateCoins": { "common": 15, "rare": 45, "ultra": 120, "secret": 300 }
+  }
 }
 ```
 
-- **调成 100% 必抓模式**：将 `physics.enableSlip` 改为 `false`。
-- **调整抽卡出货率与保底**：修改 `gacha.tierWeights`（稀有度权重）、`gacha.cardsPerBox`（每盒出卡数）或 `gacha.pityUltraAfter`（连续未出 Ultra 的保底盒数）。
-- **替换品牌与海报标题**：直接修改 `cabinet` 中的任意文案字段。
+- **调整抓力保底与推盒力度**：修改 `physics.pityMaxPowerAfter`（连续抓空几次充满 MAX GRIP）与 `physics.edgePushStrength`（卡边推落力度）。
+- **调整抽卡数量、SSR 概率与重复卡金币**：修改 `gacha.cardsPerBoxMin/Max`、`gacha.tierWeights.secret` 与 `gacha.duplicateCoins`。
 
 ---
 
-### 一、进阶修改抓娃娃机 3D 外观、视角与物理细节
-
-如需修改材质颜色、几何结构或深度物理规则，可编辑 `src/engine/claw/clawEngine.ts` 与 `src/engine/claw/textures.ts`：
-
-1. **修改机身材质与配色**（`src/engine/claw/clawEngine.ts` 搜索 `Shared PBR Materials`）
-   - `matCabinet`：机身奶油白外壳颜色（默认 `#f5f1e8`）
-   - `matChampagne`：香槟金金属立柱与边框（默认 `#d7cebe`）
-   - `matBrass`：黄铜装饰件、玻璃夹、轴承与摇杆环（默认 `#e0bc6a`）
-   - `matCoral` / `matCoralGlow`：珊瑚红摇杆球头、DROP 按钮与出奖口护栏（默认 `#f0542c`）
-   - `starMat`：机顶 3D 星星雕塑材质（默认金色 `#ffd966`）
-
-2. **定制灯箱、海报、侧贴、台面与 LED 屏幕排版**（`src/engine/claw/textures.ts`）
-   - 分别对应 `createMarqueeTexture()`、`createFrontPosterTexture()`、`createCabinetSideTexture()`、`createBackWallTexture()`、`createControlDeckTexture()`、`createPlayfieldDeckTexture()` 与 `drawLedCounterCanvas()`。
-
-3. **修改相机视角预设**（`src/engine/claw/clawEngine.ts`）
-   - 在 `CAMERA_PRESETS` 中调整桌面端正面/侧面/俯视坐标；在 `getResponsivePreset()` 中调整移动端竖屏的拉远距离与俯仰重心。
-
-4. **调整盲盒数量与复杂防卡阻逻辑**（`src/engine/claw/clawEngine.ts`）
-   - 搜索 `populateBoxes` 修改 `slots` 坐标数组（默认 12 个盲盒，含 2 个二层叠放盒）。
-   - 搜索 `betweenTwo` / `wedgedBetweenTwo` 调节双盒缝隙轻推力度；搜索 `snagTimer` 调节被邻盒卡住后的脱爪灵敏度。
-
----
-
-### 二、如何修改盲盒样式、配色与包装印刷
-
-1. **快速改系列名与配色**：优先在 `public/config.json` 的 `skins` 数组增删（代码默认兜底值位于 `src/data/art.ts` 的 `PACK_SKINS`），娃娃机内 3D 盲盒与 Stage 2 拆盒界面的包装色会自动同步。
-2. **修改娃娃机内 3D 盲盒尺寸与六面贴图**：
-   - 物理与几何尺寸：在 `src/engine/claw/clawEngine.ts` 顶部修改 `BOX_W`（`0.5`）、`BOX_H`（`0.68`）、`BOX_D`（`0.26`）。
-   - 六面印刷设计：在 `src/engine/claw/textures.ts` 编辑 `createBlindBoxMaterials()`。
-3. **修改拆盒界面（Stage 2）的 3D 盲盒文案与外观**：
-   - 盒面结构与文字：`src/components/UnboxOverlay.tsx`。
-   - 盒体圆角、厚度、拉条与光泽样式：`src/index.css`（搜索 `.pack`、`--pw`、`--ph`、`--pd`、`.zip-band`）。
-
----
-
-### 三、如何修改盲盒拆开后的卡片与角色立绘
-
-1. **修改卡片名称、编号、稀有度与单卡权重**：
-   - 优先在 `public/config.json` 的 `cards` 数组中编辑；`tier` 支持 `'common'`（磨砂星点闪）、`'rare'`（深蓝全息闪）、`'ultra'`（鎏金放射全息闪），`weight` 控制同稀有度内的相对权重。
-2. **替换或新增角色分层图片**（`src/assets/art/` + `src/data/art.ts`）
-   - 每个角色由 `*_body.webp`（主体）、`*_eye_0.webp` / `*_eye_1.webp`（左右眼）、`*_mouth.webp`（嘴巴）、`*_joy.webp`（悬停开心表情）组成，在 `src/data/art.ts` 的 `ART` 对象中配置 `[left%, top%, width%, src]` 百分比定位。
-   - **如果只想用单张整图（不需眼球追踪）**：把 `body` 替换为你的完整插画，并在 `src/engine/holoEngine.ts` 的 `rig()` 函数中只返回 `<img class="body" src="${body}" alt="">`。
-3. **修改卡片排版结构与扇形展开动画**（`src/engine/holoEngine.ts`）
-   - 搜索 `cardHTML` 修改卡片 DOM（含 `NEW` 徽标与编号分母 `No. ${d.no}/120`）；搜索 `fanPos` / `spread` 调整不同出卡数量下的扇形展开角度与间距。
-4. **修改每张卡的专属背景与全息反光特效**（`src/index.css`）
-   - 修改 `.common`、`.rare`、`.ultra` 调整稀有度卡框渐变与全息层；新增角色 `key: 'mychar'` 时，在 `src/index.css` 添加 `.mychar { --frame: ...; }` 与 `.mychar .win { background: ...; }` 即可同步生效于拆盒卡片与图鉴墙。
-
----
-
-## 本地运行
+## 本地运行与生产部署
 
 ```bash
 # 安装依赖
 npm install
 
-# 启动开发服务器（端口 3000）
+# 启动全栈开发服务器（Express + Vite，端口 3000）
 npm run dev
 
-# 类型检查与生产构建
+# 类型检查与前端生产构建
 npm run lint
 npm run build
+
+# 启动生产服务（建议配置环境变量 SESSION_SECRET）
+NODE_ENV=production SESSION_SECRET="replace-with-32-byte-random-hex" npm start
 ```
 
 ---
 
 ## 技术栈
 
-- **React 19 + TypeScript + Vite 6 + Tailwind CSS 4**
-- **Three.js**：PBR 材质、`RoomEnvironment` 棚拍反射、`BufferGeometryUtils.mergeGeometries` 静态合批、`InstancedMesh` 跑马灯/彩虹灯带/接触阴影、三档分级程序化 `CanvasTexture`
-- **cannon-es**：3D 刚体动力学、真实镂空出奖通道、空闲休眠跳步与物理碰撞反馈
-- **Web Audio API**：零外部音频依赖的程序化机械、碰撞与拆盒音效合成
+- **前端**：React 19 + TypeScript + Vite 8 + Tailwind CSS 4 + Three.js（合批、`InstancedMesh`、`UnrealBloomPass`）+ cannon-es 3D 刚体物理 + Web Audio API + `qrcode`
+- **后端**：Node.js 22 + Express 4（服务端权威抓力/抽卡判定、HMAC-SHA256 一次性票据、CSPRNG 随机抽卡）
+

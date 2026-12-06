@@ -106,12 +106,14 @@ export const ART: Record<CharacterKey, CharacterArt> = {
   },
 };
 
+export type CardTier = 'common' | 'rare' | 'ultra' | 'secret';
+
 export interface CardSpec {
   name: string;
   key: Exclude<CharacterKey, 'sparkle'>;
   type: string;
   no: string;
-  tier: 'common' | 'rare' | 'ultra';
+  tier: CardTier;
   label: string;
   mark: string;
 }

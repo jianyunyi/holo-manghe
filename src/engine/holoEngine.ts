@@ -69,19 +69,29 @@ const rig = ({ body, eyes, mouth, joy }: CharacterArt) =>
   `<img class="smile" style="${boxOf(mouth)}" src="${mouth[3]}" alt="">` +
   (joy ? `<img class="joy" style="${boxOf(joy)}" src="${joy[3]}" alt="">` : '');
 
-const cardHTML = (d: CardSpec | GachaCardSpec) =>
-  `<i class="slab"></i><i class="slab"></i><i class="slab"></i>` +
-  `<div class="face">` +
-  `${'isNew' in d && d.isNew ? '<span class="new-badge">NEW</span>' : ''}` +
-  `<div class="win"><i class="drop"></i></div>` +
-  `<b class="name">${d.name}</b>` +
-  `<span class="type">${d.type}</span>` +
-  `<i class="rule"></i>` +
-  `<span class="no">No. ${d.no}/120</span>` +
-  `<span class="rar">${d.mark} ${d.label}</span>` +
-  `<i class="holo"></i><i class="glare"></i><i class="glaze"></i>` +
-  `</div>` +
-  `<div class="pop">${rig(ART[d.key])}</div>`;
+const cardHTML = (d: CardSpec | GachaCardSpec) => {
+  const isNew = 'isNew' in d && d.isNew;
+  const dupCoins = 'duplicateCoins' in d && typeof d.duplicateCoins === 'number' && d.duplicateCoins > 0 ? d.duplicateCoins : 0;
+  const ribbon = isNew
+    ? '<span class="new-badge">NEW</span>'
+    : dupCoins > 0
+      ? `<span class="coin-badge">+${dupCoins} ✦</span>`
+      : '';
+  return (
+    `<i class="slab"></i><i class="slab"></i><i class="slab"></i>` +
+    `<div class="face">` +
+    ribbon +
+    `<div class="win"><i class="drop"></i></div>` +
+    `<b class="name">${d.name}</b>` +
+    `<span class="type">${d.type}</span>` +
+    `<i class="rule"></i>` +
+    `<span class="no">No. ${d.no}/120</span>` +
+    `<span class="rar">${d.mark} ${d.label}</span>` +
+    `<i class="holo"></i><i class="glare"></i><i class="glaze"></i>` +
+    `</div>` +
+    `<div class="pop">${rig(ART[d.key])}</div>`
+  );
+};
 
 const blink = (list: HTMLElement[], times = 1) => {
   for (const e of list) {

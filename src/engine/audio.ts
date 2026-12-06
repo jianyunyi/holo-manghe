@@ -1,3 +1,5 @@
+import { installH5AudioWake } from '../utils/h5Bridge';
+
 const VOLUME = 0.8;
 const PENTATONIC = [0, 2, 4, 7, 9] as const;
 
@@ -551,10 +553,12 @@ export class AudioEngine {
   private sfx: SoundVoices | undefined;
   private muted: boolean;
   private handheld: boolean;
+  private stopH5Wake: (() => void) | undefined;
 
   constructor(handheld: boolean, initialMuted: boolean) {
     this.handheld = handheld;
     this.muted = initialMuted;
+    this.stopH5Wake = installH5AudioWake(this.wake);
   }
 
   wake = () => {
@@ -640,6 +644,8 @@ export class AudioEngine {
   }
 
   dispose() {
+    this.stopH5Wake?.();
+    this.stopH5Wake = undefined;
     this.sfx?.dispose();
     this.sfx = undefined;
   }

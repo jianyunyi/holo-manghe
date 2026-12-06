@@ -2,10 +2,10 @@
   "cabinet": {
     "brand": "holo",
     "marqueeTitle": "BLIND BOX CLAW",
-    "marqueeSubtitle": "SERIES 01 ★ 5 HOLO CARDS INSIDE",
+    "marqueeSubtitle": "SERIES 01 ★ 3–5 CARDS + SSR HIDDEN",
     "sideSubtitle": "BLIND BOX ARCADE  ·  SERIES 01",
     "modelCode": "MODEL HC-01",
-    "posterTitle": "COLLECT ALL 5 HOLO CHARACTERS",
+    "posterTitle": "COLLECT ALL 5 + SSR HIDDEN",
     "posterFooter": "TOKYO BOUTIQUE EDITION  ·  FREE PLAY ★"
   },
   "physics": {
@@ -14,7 +14,9 @@
     "clawSpeed": 1.65,
     "enableSlip": true,
     "slipThreshold": 0.24,
-    "slipChance": 0.5
+    "slipChance": 0.5,
+    "pityMaxPowerAfter": 3,
+    "edgePushStrength": 1.0
   },
   "skins": [
     { "name": "Cobalt", "color": "#2b3ff0" },
@@ -26,12 +28,21 @@
   ],
   "gacha": {
     "cardsPerBox": 5,
+    "cardsPerBoxMin": 3,
+    "cardsPerBoxMax": 5,
     "pityUltraAfter": 3,
     "guaranteeRarePerBox": true,
     "tierWeights": {
-      "common": 58,
-      "rare": 32,
-      "ultra": 10
+      "common": 55,
+      "rare": 30,
+      "ultra": 12,
+      "secret": 3
+    },
+    "duplicateCoins": {
+      "common": 15,
+      "rare": 45,
+      "ultra": 120,
+      "secret": 300
     }
   },
   "cards": [
@@ -84,6 +95,17 @@
       "label": "Ultra rare",
       "mark": "★",
       "weight": 1.0
+    },
+    {
+      "name": "Eclipse Nova",
+      "key": "nova",
+      "type": "Eclipse",
+      "no": "121",
+      "tier": "secret",
+      "label": "SSR Hidden",
+      "mark": "✦✦",
+      "weight": 1.0,
+      "isSecret": true
     }
   ]
 }

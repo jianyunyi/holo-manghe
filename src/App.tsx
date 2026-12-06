@@ -7,7 +7,9 @@ import {
   BookOpen,
   ChevronDown,
   ChevronUp,
+  PackageOpen,
   RotateCcw,
+  Zap,
 } from 'lucide-react';
 import type { PackSkin } from './data/art';
 import {
@@ -16,7 +18,6 @@ import {
   loadAppConfig,
   loadCollectionState,
   resetCollectionState,
-  rollBlindBoxCards,
   type AppConfig,
   type CollectionState,
   type GachaCardSpec,
@@ -27,6 +28,14 @@ import {
   type ClawController,
   type ClawStateSnapshot,
 } from './engine/claw/clawEngine';
+import {
+  buySuperGripAuthoritative,
+  craftMissingCardAuthoritative,
+  initGameSession,
+  openBlindBoxAuthoritative,
+  requestClawAttempt,
+  resetCollectionAuthoritative,
+} from './services/gameApi';
 import { UnboxOverlay } from './components/UnboxOverlay';
 import { VirtualJoystick } from './components/VirtualJoystick';
 import { CollectionDrawer } from './components/CollectionDrawer';
@@ -51,6 +60,9 @@ function readInitialCaught(): number {
 interface UnboxSession {
   skin: PackSkin;
   cards: GachaCardSpec[];
+  coinsEarned: number;
+  verified: boolean;
+  receiptId: string | null;
 }
 
 const CAMERA_ORDER: CameraPreset[] = ['front', 'side', 'top'];
@@ -70,6 +82,11 @@ export default function App() {
     totalBoxes: 12,
     targetSeries: null,
     statusMessage: 'Ready — align the claw and drop',
+    gripPower: 0,
+    missedStreak: 0,
+    pityMax: DEFAULT_CONFIG.physics.pityMaxPowerAfter,
+    superGripReady: false,
+    pickupSeries: null,
   });
 
   const canvasMountRef = useRef<HTMLDivElement>(null);
@@ -85,7 +102,7 @@ export default function App() {
     collectionRef.current = collection;
   }, [collection]);
 
-  // Load external /config.json on mount and hot-apply branding, physics & gacha odds
+  // Load external /config.json & initialize server-authoritative anti-tamper session
   useEffect(() => {
     let cancelled = false;
     loadAppConfig().then((loaded) => {
@@ -94,26 +111,37 @@ export default function App() {
       setConfig(loaded);
       clawRef.current?.applyConfig(loaded);
     });
+    initGameSession().then((sess) => {
+      if (cancelled || !sess) return;
+      clawRef.current?.syncServerPity(sess.missedStreak, sess.superGripReady);
+    });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const handleBoxCaught = useCallback((skin: PackSkin) => {
-    const { cards, nextCollection } = rollBlindBoxCards(configRef.current, collectionRef.current);
-    collectionRef.current = nextCollection;
-    setCollection(nextCollection);
+  const handleBoxCaught = useCallback((skin: PackSkin, winToken: string | null) => {
+    openBlindBoxAuthoritative(winToken, configRef.current, collectionRef.current).then((result) => {
+      collectionRef.current = result.nextCollection;
+      setCollection(result.nextCollection);
 
-    setCaughtCount((prev) => {
-      const next = prev + 1;
-      try {
-        window.localStorage.setItem('holo-claw-caught', String(next));
-      } catch {
-        // ignore storage errors
-      }
-      return next;
+      setCaughtCount((prev) => {
+        const next = prev + 1;
+        try {
+          window.localStorage.setItem('holo-claw-caught', String(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+      setUnboxSession({
+        skin,
+        cards: result.cards,
+        coinsEarned: result.coinsEarned,
+        verified: result.verified,
+        receiptId: result.receiptId,
+      });
     });
-    setUnboxSession({ skin, cards });
   }, []);
 
   // Initialize Three.js 3D Claw Machine once inside isolated canvas container
@@ -128,6 +156,7 @@ export default function App() {
       {
         onStateChange: (snap) => setClawSnap(snap),
         onBoxCaught: handleBoxCaught,
+        onRequestAttempt: requestClawAttempt,
       },
       configRef.current
     );
@@ -193,7 +222,15 @@ export default function App() {
   };
 
   const handleDrop = () => {
-    clawRef.current?.dropClaw();
+    if (clawSnap.phase === 'pickup') {
+      clawRef.current?.claimPickupBox();
+    } else {
+      clawRef.current?.dropClaw();
+    }
+  };
+
+  const handleClaimPickup = () => {
+    clawRef.current?.claimPickupBox();
   };
 
   const handleRestock = () => {
@@ -204,10 +241,29 @@ export default function App() {
     clawRef.current?.setMoveInput(dx, dz);
   }, []);
 
+  const handleBuySuperGrip = async (cost: number): Promise<boolean> => {
+    if (clawSnap.superGripReady) return false;
+    const res = await buySuperGripAuthoritative(cost, collectionRef.current);
+    if (!res?.ok) return false;
+    collectionRef.current = res.nextCollection;
+    setCollection(res.nextCollection);
+    clawRef.current?.activateSuperGrip();
+    return true;
+  };
+
+  const handleCraftMissingCard = async (cost: number): Promise<GachaCardSpec | null> => {
+    const result = await craftMissingCardAuthoritative(cost, configRef.current, collectionRef.current);
+    if (!result) return null;
+    collectionRef.current = result.nextCollection;
+    setCollection(result.nextCollection);
+    return result.card;
+  };
+
   const handleResetAlbum = () => {
     const empty = resetCollectionState();
     collectionRef.current = empty;
     setCollection(empty);
+    resetCollectionAuthoritative().catch(() => {});
   };
 
   const bindMove = (dx: number, dz: number) => ({
@@ -224,10 +280,15 @@ export default function App() {
   const discoveredCount = config.cards.filter((c) => Boolean(collection.entries[cardIdOf(c)])).length;
   const totalUnique = config.cards.length;
 
+  const isPickup = clawSnap.phase === 'pickup';
   const isBusy = clawSnap.phase !== 'ready';
+  const gripPct = Math.round(Math.min(100, Math.max(0, clawSnap.gripPower)));
+
   const dropLabel =
     clawSnap.phase === 'ready'
-      ? 'Drop Claw'
+      ? clawSnap.superGripReady
+        ? 'MAX Drop'
+        : 'Drop Claw'
       : clawSnap.phase === 'dropping'
         ? 'Dropping...'
         : clawSnap.phase === 'grabbing'
@@ -236,7 +297,9 @@ export default function App() {
             ? 'Lifting...'
             : clawSnap.phase === 'returning'
               ? 'To Chute...'
-              : 'Opening...';
+              : clawSnap.phase === 'dispensing'
+                ? 'Sliding...'
+                : 'Open Box';
 
   return (
     <>
@@ -258,6 +321,10 @@ export default function App() {
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">
               Cabinet {clawSnap.boxesLeft}/{clawSnap.totalBoxes}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="claw-coins tabular-nums" id="hud-coins">
+              ✦ {collection.coins}
             </span>
             <span className="claw-meta-sep-status" aria-hidden="true">·</span>
             <span className="claw-status" id="claw-status">
@@ -314,6 +381,18 @@ export default function App() {
           className={`claw-dock-wrap${dockOpen ? '' : ' collapsed'}`}
           aria-label="Claw machine controls"
         >
+          {isPickup && (
+            <button
+              type="button"
+              className="pickup-claim-btn"
+              id="claim-pickup-btn"
+              onClick={handleClaimPickup}
+            >
+              <PackageOpen size={16} strokeWidth={2.2} aria-hidden="true" />
+              <span>Open {clawSnap.pickupSeries ?? 'Blind'} Box</span>
+            </button>
+          )}
+
           <button
             type="button"
             className="dock-toggle"
@@ -389,16 +468,38 @@ export default function App() {
 
               <div className="dock-divider" aria-hidden="true" />
 
-              {/* Primary coral-red arcade Drop Claw trigger */}
-              <button
-                type="button"
-                className="drop-btn"
-                id="drop-btn"
-                disabled={isBusy}
-                onClick={handleDrop}
-              >
-                <span>{dropLabel}</span>
-              </button>
+              {/* Primary arcade Drop Claw / Open Box trigger + Grip Power pity bar */}
+              <div className="drop-stack">
+                <button
+                  type="button"
+                  className={`drop-btn${clawSnap.superGripReady && !isPickup ? ' super' : ''}${isPickup ? ' pickup-ready' : ''}`}
+                  id="drop-btn"
+                  disabled={isBusy && !isPickup}
+                  onClick={handleDrop}
+                >
+                  {clawSnap.superGripReady && clawSnap.phase === 'ready' && (
+                    <Zap size={15} strokeWidth={2.4} aria-hidden="true" />
+                  )}
+                  {isPickup && <PackageOpen size={15} strokeWidth={2.3} aria-hidden="true" />}
+                  <span>{dropLabel}</span>
+                </button>
+
+                <div
+                  className={`grip-meter${clawSnap.superGripReady ? ' max' : ''}`}
+                  id="grip-meter"
+                  title="Consecutive misses build claw grip power to 100% MAX GRIP guarantee"
+                >
+                  <div className="grip-meter-head">
+                    <span className="grip-meter-label">
+                      {clawSnap.superGripReady ? 'MAX GRIP' : 'Grip Power'}
+                    </span>
+                    <span className="grip-meter-val tabular-nums">{gripPct}%</span>
+                  </div>
+                  <div className="grip-meter-track" aria-hidden="true">
+                    <div className="grip-meter-fill" style={{ width: `${gripPct}%` }} />
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div className="dock-divider" aria-hidden="true" />
@@ -444,6 +545,9 @@ export default function App() {
         <CollectionDrawer
           config={config}
           collection={collection}
+          superGripReady={clawSnap.superGripReady}
+          onBuySuperGrip={handleBuySuperGrip}
+          onCraftMissingCard={handleCraftMissingCard}
           onClose={() => setAlbumOpen(false)}
           onReset={handleResetAlbum}
         />
@@ -452,8 +556,13 @@ export default function App() {
       {/* Stage 2: Interactive 3D Blind Box Unboxing & Probability Gacha Reveal */}
       {unboxSession !== null && (
         <UnboxOverlay
+          brand={config.cabinet.brand}
           skin={unboxSession.skin}
           cards={unboxSession.cards}
+          coinsEarned={unboxSession.coinsEarned}
+          caughtCount={caughtCount}
+          receiptId={unboxSession.receiptId}
+          serverVerified={unboxSession.verified}
           muted={muted}
           onReturnToClaw={() => setUnboxSession(null)}
         />
