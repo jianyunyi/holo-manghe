@@ -1,0 +1,6 @@
+{
+  "name": "Holo Card Pack",
+  "description": "Interactive 3D holographic foil card pack tearing experience with collectible cards, rainbow light flow, confetti physics, and procedural Web Audio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
